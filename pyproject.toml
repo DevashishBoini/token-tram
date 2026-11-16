@@ -7,5 +7,9 @@ dependencies = [
     "transformers",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = ["pytest"]
+
+[tool.poetry]
+# Application, not a library: install dependencies only, don't package the project.
+package-mode = false

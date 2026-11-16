@@ -5,9 +5,13 @@ Model: `Qwen/Qwen3-0.6B`
 
 ## Setup
 
+Uses [Poetry](https://python-poetry.org/). Install it once (`pipx install poetry`), then from the repo root:
+
 ```bash
-pip install -e ".[dev]"
+poetry install             # creates the venv and installs runtime + dev deps from poetry.lock
 ```
+
+Run commands inside the venv with `poetry run`, e.g. `poetry run pytest tests/`.
 
 ## Model
 
@@ -22,13 +26,13 @@ hf download Qwen/Qwen3-0.6B --local-dir models/Qwen3-0.6B
 Run from the repo root:
 
 ```bash
-python reference/make_golden.py   # writes reference/golden.json
+poetry run python reference/make_golden.py   # writes reference/golden.json
 ```
 
 ## Tests
 
 ```bash
-pytest tests/
+poetry run pytest tests/
 ```
 
 ## Progress
