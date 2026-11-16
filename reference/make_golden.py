@@ -4,34 +4,53 @@ import json
 from pathlib import Path
 
 import torch
+from huggingface_hub import snapshot_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL = "Qwen/Qwen3-0.6B"
+MODEL_REPO = "Qwen/Qwen3-0.6B"  # Hugging Face repo to download from
+MODEL = Path("models/Qwen3-0.6B")  # local folder, git-ignored
+
+
+def ensure_model(path: Path = MODEL, repo_id: str = MODEL_REPO) -> Path:
+    """Download the model into `path` if it isn't already there."""
+    if (path / "config.json").exists():
+        return path
+    print(f"{path} not found, downloading {repo_id}...")
+    snapshot_download(repo_id=repo_id, local_dir=path)
+    return path
 
 
 def main() -> None:
     prompts = json.loads(Path("reference/prompts.json").read_text())
-    tokenizer = AutoTokenizer.from_pretrained(MODEL)
-    model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.float32)
+    model_path = ensure_model()
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32)
     model.eval()
 
     results = []
     for prompt in prompts:
+        # inputs["input_ids"]:      (batch_size, prompt_len)  token IDs of the prompt
+        # inputs["attention_mask"]: (batch_size, prompt_len)  1 for real tokens, 0 for padded ones
         inputs = tokenizer(prompt, return_tensors="pt")
         with torch.inference_mode():
-            out = model.generate(
-            input_ids=inputs.input_ids,
-            attention_mask=inputs.attention_mask,
+            # output: (batch_size, prompt_len + new_len), where new_len <= max_new_tokens
+            # (prompt tokens followed by generated tokens; stops early at EOS)
+            output = model.generate(
+            input_ids=inputs.input_ids,           # (batch_size, prompt_len) int64
+            attention_mask=inputs.attention_mask, # (batch_size, prompt_len) int64, same shape
             max_new_tokens=128,
             do_sample=False ## greedy decoding
         )
-            
-        new_ids = out[0, inputs["input_ids"].shape[1]:].tolist()
+
+        prompt_len = inputs["input_ids"].shape[1]  # number of prompt tokens
+        # output[0, prompt_len:] -> (new_len,) -> plain list of new_len ints
+        new_ids = output[0, prompt_len:].tolist()
         results.append({
             "prompt": prompt,
+            # inputs[...][0] drops the batch dim -> (prompt_len,) -> list of prompt_len ints
             "input_ids": inputs["input_ids"][0].tolist(),
             "attention_mask": inputs["attention_mask"][0].tolist(),
-            "output_ids": new_ids,
+            "output_ids": new_ids,  # list of new_len ints
             "text": tokenizer.decode(new_ids),
         })
 
