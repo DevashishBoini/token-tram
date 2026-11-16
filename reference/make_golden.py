@@ -25,14 +25,25 @@ def main() -> None:
     prompts = json.loads(Path("reference/prompts.json").read_text())
     model_path = ensure_model()
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32).to(device)
+    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.float32).to(device)
     model.eval()
+
+    print(f"Model {MODEL_REPO} loaded on {device}.")
+    print(f"Generating {len(prompts)} reference outputs with {MODEL_REPO}...")
 
     results = []
     for prompt in prompts:
         # inputs["input_ids"]:      (batch_size, prompt_len)  token IDs of the prompt
         # inputs["attention_mask"]: (batch_size, prompt_len)  1 for real tokens, 0 for padded ones
-        inputs = tokenizer(prompt, return_tensors="pt").to(device)
+        # Wrap the prompt in the chat template with thinking disabled: the template
+        # inserts an empty <think></think> block so the model answers directly.
+        text = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        inputs = tokenizer(text, return_tensors="pt").to(device)
         with torch.inference_mode():
             # output: (batch_size, prompt_len + new_len), where new_len <= max_new_tokens
             # (prompt tokens followed by generated tokens; stops early at EOS)
@@ -52,7 +63,7 @@ def main() -> None:
             "input_ids": inputs["input_ids"][0].tolist(),
             "attention_mask": inputs["attention_mask"][0].tolist(),
             "output_ids": new_ids,  # list of new_len ints
-            "text": tokenizer.decode(new_ids),
+            "text": tokenizer.decode(new_ids, skip_special_tokens=True),
         })
 
     Path("reference/golden.json").write_text(json.dumps(results, indent=2))
