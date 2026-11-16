@@ -9,6 +9,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL_REPO = "Qwen/Qwen3-0.6B"  # Hugging Face repo to download from
 MODEL = Path("models/Qwen3-0.6B")  # local folder, git-ignored
+device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def ensure_model(path: Path = MODEL, repo_id: str = MODEL_REPO) -> Path:
@@ -24,14 +25,14 @@ def main() -> None:
     prompts = json.loads(Path("reference/prompts.json").read_text())
     model_path = ensure_model()
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32)
+    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32).to(device)
     model.eval()
 
     results = []
     for prompt in prompts:
         # inputs["input_ids"]:      (batch_size, prompt_len)  token IDs of the prompt
         # inputs["attention_mask"]: (batch_size, prompt_len)  1 for real tokens, 0 for padded ones
-        inputs = tokenizer(prompt, return_tensors="pt")
+        inputs = tokenizer(prompt, return_tensors="pt").to(device)
         with torch.inference_mode():
             # output: (batch_size, prompt_len + new_len), where new_len <= max_new_tokens
             # (prompt tokens followed by generated tokens; stops early at EOS)
