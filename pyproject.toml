@@ -13,3 +13,7 @@ dev = ["pytest"]
 [tool.poetry]
 # Application, not a library: install dependencies only, don't package the project.
 package-mode = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]  # lets tests import impl without installing it
+testpaths = ["tests"]
