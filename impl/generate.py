@@ -1,0 +1,36 @@
+"""Generation loops. Stage 1: greedy decoding, no KV cache (each step reruns the full sequence)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import torch
+from torch import nn
+
+
+@torch.inference_mode()
+def greedy_generate(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    max_new_tokens: int,
+    eos_token_ids: Sequence[int] = (),
+) -> list[int]:
+    """input_ids: (1, prompt_len). Returns the new token ids.
+
+    Like Hugging Face generate(), the EOS token is included in the output when
+    it is produced, and generation stops there.
+    """
+    if input_ids.shape[0] != 1:
+        raise ValueError("greedy_generate supports batch size 1 in stage 1")
+
+    ids = input_ids
+    new_ids: list[int] = []
+    for _ in range(max_new_tokens):
+        logits = model(ids)  # (1, seq, vocab)
+        next_id = int(logits[0, -1].argmax())
+        new_ids.append(next_id)
+        if next_id in eos_token_ids:
+            break
+        next_tensor = torch.tensor([[next_id]], dtype=ids.dtype, device=ids.device)
+        ids = torch.cat([ids, next_tensor], dim=1)
+    return new_ids
