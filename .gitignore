@@ -1,4 +1,5 @@
 /weights/
+/results/
 __pycache__/
 *.egg-info/
 .env
