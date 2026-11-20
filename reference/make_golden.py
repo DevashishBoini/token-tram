@@ -8,7 +8,7 @@ from huggingface_hub import snapshot_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL_REPO = "Qwen/Qwen3-0.6B"  # Hugging Face repo to download from
-MODEL = Path("models/Qwen3-0.6B")  # local folder, git-ignored
+MODEL = Path("weights/Qwen3-0.6B")  # local folder, git-ignored
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
