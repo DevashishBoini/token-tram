@@ -9,7 +9,8 @@ from impl.loader import load_model
 
 MODEL_DIR = Path("weights/Qwen3-0.6B")
 GOLDEN = Path("reference/golden.json")
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# CPU on purpose: both fp32 models (about 2.4 GB each) would not fit on a 4 GB GPU together.
+DEVICE = "cpu"
 
 pytestmark = pytest.mark.skipif(
     not (MODEL_DIR / "model.safetensors").exists(), reason="model not downloaded"
