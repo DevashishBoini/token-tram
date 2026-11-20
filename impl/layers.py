@@ -72,6 +72,22 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return x * cos + rotate_half(x) * sin
 
 
+def naive_causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Causal attention written out step by step, as a reference for the fused kernel.
+
+    q, k, v: (batch, heads, seq, head_dim), with the same number of heads.
+    Computes softmax(q k^T / sqrt(d) + causal mask) v. It materializes the full
+    (seq, seq) score matrix per head, so it is slow and memory-hungry, but easy to read.
+    Gives the same result as F.scaled_dot_product_attention(..., is_causal=True).
+    """
+    seq = q.shape[-2]
+    scores = (q @ k.transpose(-2, -1)) * (q.shape[-1] ** -0.5)  # (b, h, seq, seq)
+    allowed = torch.ones(seq, seq, dtype=torch.bool, device=q.device).tril()
+    scores = scores.masked_fill(~allowed, float("-inf"))  # no looking at future tokens
+    weights = torch.softmax(scores.float(), dim=-1).to(v.dtype)  # rows sum to 1
+    return weights @ v  # weighted mix of the values
+
+
 class Attention(nn.Module):
     """Grouped-query self-attention over the whole sequence (no KV cache yet)."""
 

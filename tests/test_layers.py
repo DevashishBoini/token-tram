@@ -2,7 +2,7 @@
 
 import torch
 
-from impl.layers import Attention, RMSNorm, RotaryEmbedding, apply_rope
+from impl.layers import Attention, RMSNorm, RotaryEmbedding, apply_rope, naive_causal_attention
 
 
 def test_rmsnorm_matches_formula():
@@ -21,6 +21,17 @@ def test_rope_at_position_zero_is_identity():
     cos, sin = rope(torch.tensor([0]))  # position 0: cos=1, sin=0
     x = torch.randn(1, 2, 1, 8)
     torch.testing.assert_close(apply_rope(x, cos, sin), x)
+
+
+def test_naive_attention_matches_sdpa():
+    """The step-by-step version must agree with PyTorch's fused kernel."""
+    torch.manual_seed(0)
+    q = torch.randn(2, 4, 6, 8)
+    k = torch.randn(2, 4, 6, 8)
+    v = torch.randn(2, 4, 6, 8)
+
+    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+    torch.testing.assert_close(naive_causal_attention(q, k, v), expected, atol=1e-5, rtol=1e-5)
 
 
 def test_attention_is_causal():
