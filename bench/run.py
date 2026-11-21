@@ -168,8 +168,10 @@ def main() -> None:
         "cold_start": cold_start,
         "configs": configs,
     }
-    args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out / f"stage-{args.stage}-{result['environment']['git_commit']}.json"
+    # One folder per run: the JSON and the plots generated from it sit together.
+    run_dir = args.out / f"stage-{args.stage}-{result['environment']['git_commit']}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "result.json"
     path.write_text(json.dumps(result, indent=2, default=str))
     print(f"wrote {path}")
 

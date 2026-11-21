@@ -43,17 +43,17 @@ Stage 1 benchmark: one request at a time, greedy, no KV cache. Run from the repo
 poetry run python -m bench.run --stage 01 --prompt-lens 128 512 --output-len 128
 ```
 
-It prints one line per prompt length (TTFT, ITL, E2E, output tok/s, peak memory) and writes `results/stage-01-<commit>.json` with the environment and every request's token timestamps. Options: `--requests` (measured, default 10), `--warmup` (default 2), `--seed`, `--device`.
+It prints one line per prompt length (TTFT, ITL, E2E, output tok/s, peak memory) and writes `results/stage-01-<commit>/result.json` with the environment, the protocol, and every request's token timestamps. Options: `--requests` (measured, default 10), `--warmup` (default 2), `--seed`, `--device`.
 
-Results are git-ignored because they depend on the machine.
+Each run gets its own folder, `results/stage-01-<commit>/`, which is committed so results can be compared across commits.
 
 To chart a result file:
 
 ```bash
-poetry run python -m bench.plot results/stage-01-<commit>.json
+poetry run python -m bench.plot results/stage-01-<commit>/result.json
 ```
 
-This writes two PNG files next to it: `-itl.png` (inter-token latency against output token number, one line per prompt length) and `-latency.png` (TTFT and E2E p50 against prompt length).
+This writes `itl.png` (inter-token latency against output token number, one line per prompt length) and `latency.png` (TTFT and E2E p50 against prompt length) into the same folder.
 
 Matplotlib is a dependency. After pulling this change on a machine, run `poetry lock` and `poetry install` so `poetry.lock` includes it.
 
@@ -72,7 +72,7 @@ impl/
 bench/
   workload.py      seeded synthetic prompts
   metrics.py       TTFT, ITL, E2E, tok/s from token timestamps
-  run.py           benchmark CLI, writes results/*.json
+  run.py           benchmark CLI, writes results/<run>/result.json
 tests/
   test_layers.py   CPU unit tests for the shared layers
   test_forward.py  logits vs Hugging Face (needs model, runs on CPU)

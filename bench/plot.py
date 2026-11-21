@@ -1,11 +1,11 @@
 """Charts for a benchmark result file, written as PNG with Matplotlib.
 
-    poetry run python -m bench.plot results/stage-01-<commit>.json
+    poetry run python -m bench.plot results/stage-01-<commit>/result.json
 
-Writes two PNG files next to the JSON:
-  <name>-itl.png      mean ITL against output token number, one line per prompt length.
-                      Without a KV cache this should rise with position.
-  <name>-latency.png  TTFT p50 and E2E p50 against prompt length.
+Writes two PNG files into the same run folder:
+  itl.png      mean ITL against output token number, one line per prompt length.
+               Without a KV cache this should rise with position.
+  latency.png  TTFT p50 and E2E p50 against prompt length.
 """
 
 from __future__ import annotations
@@ -78,13 +78,13 @@ def plot_latency(configs: list[dict], path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("result", type=Path, help="results/stage-NN-<commit>.json")
+    parser.add_argument("result", type=Path, help="results/stage-NN-<commit>/result.json")
     args = parser.parse_args()
 
     configs = json.loads(args.result.read_text())["configs"]
-    stem = args.result.with_suffix("")
-    itl_path = Path(f"{stem}-itl.png")
-    latency_path = Path(f"{stem}-latency.png")
+    run_dir = args.result.parent
+    itl_path = run_dir / "itl.png"
+    latency_path = run_dir / "latency.png"
     plot_itl(configs, itl_path)
     plot_latency(configs, latency_path)
     print(f"wrote {itl_path}\nwrote {latency_path}")
