@@ -61,5 +61,8 @@ class Qwen3ForCausalLM(CausalLM):
         if cfg.tie_word_embeddings:    # Share one table for reading tokens in (embed_tokens) and scoring tokens out (lm_head).
             self.lm_head.weight = self.model.embed_tokens.weight
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.lm_head(self.model(input_ids))
+    def forward(self, input_ids: torch.Tensor, logits_to_keep: int = 0) -> torch.Tensor:
+        hidden = self.model(input_ids)  # (batch, seq, hidden)
+        if logits_to_keep:
+            hidden = hidden[:, -logits_to_keep:]  # score only the last n positions
+        return self.lm_head(hidden)

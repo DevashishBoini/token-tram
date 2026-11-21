@@ -14,7 +14,7 @@ from impl.models import build_model
 def load_model(
     path: str | Path,
     device: str = "cpu",
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype = torch.bfloat16,  # the checkpoint's native dtype
 ) -> torch.nn.Module:
     path = Path(path)
     config = ModelConfig.from_pretrained(path)
