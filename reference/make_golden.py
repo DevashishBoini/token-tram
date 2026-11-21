@@ -25,7 +25,7 @@ def main() -> None:
     prompts = json.loads(Path("reference/prompts.json").read_text())
     model_path = ensure_model()
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.float32).to(device)
+    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16).to(device)
     model.eval()
 
     print(f"Model {MODEL_REPO} loaded on {device}.")
@@ -51,7 +51,8 @@ def main() -> None:
             input_ids=inputs.input_ids,           # (batch_size, prompt_len) int64
             attention_mask=inputs.attention_mask, # (batch_size, prompt_len) int64, same shape
             max_new_tokens=128,
-            do_sample=False ## greedy decoding
+            do_sample=False, ## greedy decoding
+            use_cache=False, # no KV cache, to match stage 1 (each step reruns the full sequence)
         )
 
         prompt_len = inputs["input_ids"].shape[1]  # number of prompt tokens
