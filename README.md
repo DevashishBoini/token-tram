@@ -45,6 +45,14 @@ poetry run python -m bench.run --stage 01 --prompt-lens 128 512 --output-len 128
 
 It prints one line per prompt length (TTFT, ITL, E2E, output tok/s, peak memory) and writes `results/stage-01-<commit>/result.json` with the environment, the protocol, and every request's token timestamps. Options: `--requests` (measured, default 10), `--warmup` (default 2), `--seed`, `--device`.
 
+Sampling (stage 2): `--temperature` (default 0 = greedy), `--top-k` (default 0 = off), `--top-p` (default 1.0 = off). The sampling settings are recorded in the result file's protocol block. Stage 2 run:
+
+```bash
+poetry run python -m bench.run --stage 02 --prompt-lens 128 256 512 --output-len 128 --temperature 0.8 --top-k 50 --top-p 0.95
+```
+
+Compare it with the stage 1 greedy run to measure the sampling overhead.
+
 Each run gets its own folder, `results/stage-01-<commit>/`, which is committed so results can be compared across commits.
 
 To chart a result file:
@@ -68,7 +76,8 @@ impl/
     qwen3.py       Qwen3 built from the shared layers
     __init__.py    REGISTRY: config.architectures[0] -> model class
   loader.py        build model + load safetensors weights
-  generate.py      greedy generation, no KV cache (stage 1)
+  sampling.py      next-token choice: greedy, or temperature / top-k / top-p
+  generate.py      generation loop, no KV cache (stage 1); greedy is temperature 0
 bench/
   workload.py      seeded synthetic prompts
   metrics.py       TTFT, ITL, E2E, tok/s from token timestamps
@@ -85,4 +94,5 @@ To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass 
 ## Progress
 
 - [x] Stage 1: forward pass and greedy generation, no KV cache
-- [ ] Stage 2: sampling
+- [x] Stage 2: sampling (temperature, top-k, top-p)
+- [ ] Stage 3: HTTP serving

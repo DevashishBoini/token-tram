@@ -1,4 +1,7 @@
-"""Generation loops. Stage 1: greedy decoding, no KV cache (each step reruns the full sequence)."""
+"""Generation loops. Stage 1: decoding with no KV cache (each step reruns the full sequence).
+
+generate() covers greedy (temperature=0) and sampling. greedy_generate() is the greedy case.
+"""
 
 from __future__ import annotations
 
@@ -7,16 +10,27 @@ from collections.abc import Callable, Sequence
 import torch
 from torch import nn
 
+from impl.sampling import sample_token
+
 
 @torch.inference_mode()
-def greedy_generate(
+def generate(
     model: nn.Module,
     input_ids: torch.Tensor,
     max_new_tokens: int,
+    *,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    seed: int = 0,
     eos_token_ids: Sequence[int] = (),
     on_token: Callable[[int], None] | None = None,
 ) -> list[int]:
     """input_ids: (1, prompt_len). Returns the new token ids.
+
+    temperature=0 is greedy decoding. Otherwise each token is sampled with the given
+    temperature, top_k and top_p. seed fixes the random draws, so the same call
+    gives the same tokens.
 
     Like Hugging Face generate(), the EOS token is included in the output when
     it is produced, and generation stops there.
@@ -26,13 +40,26 @@ def greedy_generate(
     the timestamps reflect finished work.
     """
     if input_ids.shape[0] != 1:
-        raise ValueError("greedy_generate supports batch size 1 in stage 1")
+        raise ValueError("generate supports batch size 1 in stage 2")
+    if temperature < 0:
+        raise ValueError("temperature must be >= 0")
+    if top_k < 0:
+        raise ValueError("top_k must be >= 0 (0 disables it)")
+    if not 0.0 < top_p <= 1.0:
+        raise ValueError("top_p must be in (0, 1]")
 
+    generator = torch.Generator(device=input_ids.device).manual_seed(seed)
     ids = input_ids
     new_ids: list[int] = []
     for _ in range(max_new_tokens):
         logits = model(ids, logits_to_keep=1)  # (1, 1, vocab): only the last position
-        next_id = int(logits[0, -1].argmax())
+        next_id = sample_token(
+            logits[0, -1],
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            generator=generator,
+        )
         new_ids.append(next_id)
         if on_token is not None:
             on_token(next_id)
@@ -41,3 +68,21 @@ def greedy_generate(
         next_tensor = torch.tensor([[next_id]], dtype=ids.dtype, device=ids.device)
         ids = torch.cat([ids, next_tensor], dim=1)
     return new_ids
+
+
+def greedy_generate(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    max_new_tokens: int,
+    eos_token_ids: Sequence[int] = (),
+    on_token: Callable[[int], None] | None = None,
+) -> list[int]:
+    """Greedy decoding. Same as generate(temperature=0)."""
+    return generate(
+        model,
+        input_ids,
+        max_new_tokens,
+        temperature=0.0,
+        eos_token_ids=eos_token_ids,
+        on_token=on_token,
+    )
