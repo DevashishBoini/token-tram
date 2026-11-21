@@ -1,0 +1,208 @@
+"""Pipeline tests: the frontend plus the engine, tokenizer and detokenizer, all running as threads
+in this process over ipc sockets. A stand-in model and tokenizer; no weights needed.
+
+Same code as the real processes, just started with threads. TestClient must be a context
+manager so the frontend's lifespan (its reply listener) runs.
+"""
+
+import json
+import threading
+
+import torch
+import torch.nn.functional as F
+from fastapi.testclient import TestClient
+from torch import nn
+
+from impl.generate import generate
+from impl.pipeline.detokenizer import run_detokenizer
+from impl.pipeline.engine import run_engine
+from impl.pipeline.launch import make_addresses
+from impl.pipeline.tokenizer_proc import run_tokenizer
+from impl.server import create_app
+
+VOCAB = 16
+
+
+class NextTokenModel(nn.Module):
+    """Always predicts (last token + 1) mod VOCAB. Deterministic, no weights."""
+
+    def forward(self, input_ids, logits_to_keep=0):
+        last = input_ids[:, -logits_to_keep:] if logits_to_keep else input_ids
+        return F.one_hot((last + 1) % VOCAB, VOCAB).float()
+
+
+class FakeTokenizer:
+    """Characters to ids and back, ids kept below VOCAB. 'h'->8, 'i'->9, id 10 -> 'k'."""
+
+    def encode(self, text):
+        return [ord(c) % VOCAB for c in text]
+
+    def encode_chat(self, messages):
+        return self.encode(messages[-1]["content"])
+
+    def decode(self, ids):
+        return "".join(chr(97 + i) for i in ids)
+
+
+def serve(eos_token_ids=(), max_queue=256, buffer_tokens=64, stall_timeout_s=30.0) -> TestClient:
+    """A running pipeline (threads) behind a TestClient. Use with `with serve(...) as client:`."""
+    addrs = make_addresses()
+    model, tok = NextTokenModel(), FakeTokenizer()
+    threading.Thread(target=run_engine, daemon=True, args=(
+        model, "cpu", eos_token_ids, addrs, max_queue, buffer_tokens, stall_timeout_s)).start()
+    threading.Thread(target=run_tokenizer, args=(tok, addrs), daemon=True).start()
+    threading.Thread(target=run_detokenizer, args=(tok, addrs), daemon=True).start()
+    return TestClient(create_app(addrs))
+
+
+def sse_events(text: str) -> list:
+    """Parse an SSE body into its JSON events; the [DONE] marker is returned as the string."""
+    events = []
+    for line in text.splitlines():
+        if line.startswith("data: "):
+            data = line[len("data: "):]
+            events.append(data if data == "[DONE]" else json.loads(data))
+    return events
+
+
+# ----- /generate (token ids) -----
+
+def test_token_stream_matches_direct_generate_greedy():
+    with serve() as c:
+        resp = c.post("/generate", json={"input_ids": [1, 2, 3], "max_new_tokens": 4, "ignore_eos": True})
+    assert resp.status_code == 200
+    tokens = [json.loads(line)["token"] for line in resp.text.splitlines() if line]
+    assert tokens == generate(NextTokenModel(), torch.tensor([[1, 2, 3]]), 4) == [4, 5, 6, 7]
+
+
+def test_token_stream_matches_direct_generate_sampled():
+    body = {"input_ids": [5], "max_new_tokens": 6, "ignore_eos": True,
+            "temperature": 0.9, "top_k": 4, "top_p": 0.9, "seed": 3}
+    with serve() as c:
+        resp = c.post("/generate", json=body)
+    tokens = [json.loads(line)["token"] for line in resp.text.splitlines() if line]
+    direct = generate(NextTokenModel(), torch.tensor([[5]]), 6, temperature=0.9, top_k=4, top_p=0.9, seed=3)
+    assert tokens == direct
+
+
+def test_response_carries_request_id_and_queue_wait_headers():
+    with serve() as c:
+        resp = c.post("/generate", json={"input_ids": [1], "max_new_tokens": 2, "ignore_eos": True})
+    assert len(resp.headers["X-Request-Id"]) == 32  # uuid4 hex
+    assert float(resp.headers["X-Queue-Wait-Ms"]) >= 0
+
+
+def test_eos_stops_stream_when_not_ignored():
+    with serve(eos_token_ids=(7,)) as c:
+        resp = c.post("/generate", json={"input_ids": [1], "max_new_tokens": 20})
+    assert [json.loads(line)["token"] for line in resp.text.splitlines()] == [2, 3, 4, 5, 6, 7]
+
+
+def test_stream_completes_with_a_one_token_buffer():
+    # Every token needs an ack back from the frontend; a missed ack would stall the engine forever.
+    with serve(buffer_tokens=1) as c:
+        resp = c.post("/generate", json={"input_ids": [1], "max_new_tokens": 20, "ignore_eos": True})
+    tokens = [json.loads(line)["token"] for line in resp.text.splitlines()]
+    assert tokens == [(i + 1) % VOCAB for i in range(1, 21)]
+
+
+def test_full_queue_answers_503():
+    with serve(max_queue=0) as c:  # no room at all: every request is rejected by the engine
+        resp = c.post("/generate", json={"input_ids": [1], "max_new_tokens": 2})
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "1"
+
+
+# ----- /v1/completions -----
+
+def test_completion_non_stream_matches_direct_generate():
+    with serve() as c:
+        resp = c.post("/v1/completions", json={"prompt": "hi", "max_tokens": 3,
+                                               "temperature": 0, "ignore_eos": True})
+    body = resp.json()
+    # 'hi' -> [8, 9]; greedy continues 10, 11, 12 -> 'k', 'l', 'm'
+    assert body["object"] == "text_completion"
+    assert body["id"] == "cmpl-" + resp.headers["X-Request-Id"]
+    choice = body["choices"][0]
+    assert choice["text"] == "klm"
+    assert choice["finish_reason"] == "length"
+    assert body["usage"] == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+
+
+def test_completion_accepts_token_list_prompt():
+    with serve() as c:
+        body = c.post("/v1/completions", json={"prompt": [8, 9], "max_tokens": 3,
+                                               "temperature": 0, "ignore_eos": True}).json()
+    assert body["choices"][0]["text"] == "klm"
+
+
+def test_completion_stream_events_and_done_marker():
+    with serve() as c:
+        resp = c.post("/v1/completions", json={"prompt": "hi", "max_tokens": 3, "temperature": 0,
+                                               "ignore_eos": True, "stream": True})
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = sse_events(resp.text)
+    assert events[-1] == "[DONE]"
+    chunks = events[:-1]
+    assert len(chunks) == 4  # one event per token (3), plus the final event with finish_reason
+    assert all(c["object"] == "text_completion" for c in chunks)
+    assert all(c["choices"][0]["finish_reason"] is None for c in chunks[:-1])
+    assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+    assert "".join(c["choices"][0]["text"] for c in chunks) == "klm"
+
+
+def test_completion_stops_at_eos_with_stop_reason():
+    with serve(eos_token_ids=(12,)) as c:
+        body = c.post("/v1/completions", json={"prompt": "hi", "max_tokens": 10, "temperature": 0}).json()
+    assert body["choices"][0]["text"] == "klm"  # EOS token (12) is included, as in generate()
+    assert body["choices"][0]["finish_reason"] == "stop"
+
+
+def test_empty_prompt_is_a_400_from_the_tokenizer_process():
+    with serve() as c:
+        resp = c.post("/v1/completions", json={"prompt": "", "max_tokens": 3})
+    assert resp.status_code == 400
+    assert "zero tokens" in resp.json()["error"]["message"]
+
+
+def test_completion_rejects_unsupported_fields_with_openai_error():
+    with serve() as c:
+        resp = c.post("/v1/completions", json={"prompt": "hi", "n": 2})
+        assert resp.status_code == 400
+        assert resp.json()["error"]["param"] == "n"
+        resp = c.post("/v1/completions", json={"prompt": "hi", "logprobs": 5})
+        assert resp.status_code == 400
+        assert resp.json()["error"]["param"] == "logprobs"
+
+
+def test_missing_prompt_is_a_400_with_error_body():
+    with serve() as c:
+        resp = c.post("/v1/completions", json={"max_tokens": 3})
+    assert resp.status_code == 400
+    assert resp.json()["error"]["type"] == "invalid_request_error"
+
+
+# ----- /v1/chat/completions -----
+
+def test_chat_non_stream_shape():
+    with serve() as c:
+        body = c.post("/v1/chat/completions", json={
+            "messages": [{"role": "user", "content": "hi"}], "max_tokens": 3,
+            "temperature": 0, "ignore_eos": True}).json()
+    assert body["object"] == "chat.completion"
+    assert body["choices"][0]["message"] == {"role": "assistant", "content": "klm"}
+    assert body["choices"][0]["finish_reason"] == "length"
+
+
+def test_chat_stream_starts_with_role_and_ends_with_done():
+    with serve() as c:
+        resp = c.post("/v1/chat/completions", json={
+            "messages": [{"role": "user", "content": "hi"}], "max_tokens": 3,
+            "temperature": 0, "ignore_eos": True, "stream": True})
+    events = sse_events(resp.text)
+    assert events[-1] == "[DONE]"
+    chunks = events[:-1]
+    assert chunks[0]["object"] == "chat.completion.chunk"
+    assert chunks[0]["choices"][0]["delta"] == {"role": "assistant", "content": ""}
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks) == "klm"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "length"
