@@ -53,6 +53,52 @@ poetry run python -m bench.run --stage 02 --prompt-lens 128 256 512 --output-len
 
 Compare it with the stage 1 greedy run to measure the sampling overhead.
 
+## Serving benchmark (stage 3)
+
+Stage 3 serves the model over HTTP and drives it at several concurrency levels. The serving stack is four processes: the HTTP frontend, a tokenizer, the engine (which owns the model and runs one request at a time, FIFO), and a detokenizer. They talk over ZMQ `PUSH`/`PULL` sockets on local `ipc://` addresses. The benchmark runs the frontend on 127.0.0.1 and starts the others itself. Run from the repo root (on the GPU VM, ideally in tmux, since the concurrency-64 runs take several minutes). Run both APIs:
+
+```bash
+poetry run python -m bench.run_http --api token --stage 03 --prompt-lens 128 256 --output-len 128 --concurrency 1 4 16 64
+poetry run python -m bench.run_http --api completions --stage 03 --prompt-lens 128 256 --output-len 128 --concurrency 1 4 16 64
+poetry run python -m bench.plot_http results/stage-03-completions-<commit>/result.json
+```
+
+Each run writes `results/stage-03-<api>-<commit>/result.json`. Options: `--requests` (measured per configuration, default 64), `--warmup` (default 2), `--port` (default 8000). The result file records whether the served output matched direct generation for the first request, and the tokenizer timings for the completions run. The charts are `http_latency.png` and `http_throughput.png`.
+
+Workload: seeded random ids drawn from single-token ASCII pieces (`ascii_token_pool`), so the same token sequence reaches the model in both runs. This differs from the stage 1 workload (random ids below `vocab - 1024`), so stage 3 numbers are not comparable with stage 1 directly. The completions run decodes the ids to text before sending; `prompt_token_mismatches` in each config counts requests where the server's tokenization changed the length. It should be 0.
+
+### API
+
+`/v1/completions` and `/v1/chat/completions` follow the OpenAI shapes: request fields (`model`, `prompt` or `messages`, `max_tokens`, `temperature`, `top_p`, `seed`, `stream`), `object` names, `choices` with `finish_reason`, `usage`, the SSE stream (`data: {...}` events, then `data: [DONE]`), and OpenAI-style 400 errors. Defaults follow OpenAI (`temperature` 1.0, `max_tokens` 16).
+
+- Not supported (400): `n` other than 1, `logprobs`.
+- Accepted and ignored: other OpenAI fields (`stop`, `presence_penalty`, `tools`, ...).
+- Extensions, not in OpenAI: `top_k`, `ignore_eos`.
+- Not OpenAI: `/generate`, the token-id endpoint the benchmark uses for the token run. It takes `input_ids` and streams `{"token": id}` lines, with no tokenizer involved.
+- Not implemented: `usage` streaming options, tool calls, multi-choice output, and the Responses API.
+
+### Request lifecycle
+
+Path: frontend → tokenizer → engine → detokenizer → frontend (`impl/pipeline/`).
+
+- Each request gets a uid, returned as `X-Request-Id` and used in the response `id` (`cmpl-<uid>`, `chatcmpl-<uid>`).
+- The frontend runs the Chapter 5 reply design: one shared listener takes every reply from the detokenizer and appends it to `ack_map[uid]`, then sets `event_map[uid]`. Each request waits on its event, clears it, swaps its list for an empty one, and yields what it took.
+- Tokenizer: encodes the prompt (text or chat template) in its own process, so the frontend's event loop never blocks on it.
+- Engine: a FIFO queue (`--max-queue`, default 256). A full queue returns 503 with `Retry-After`. It runs one request at a time, with no scheduler. `X-Queue-Wait-Ms` gives the time from enqueue to start; the benchmark records it per request (`queue_wait_p50_ms`, `queue_wait_p95_ms` per config).
+- Detokenizer: a separate process keeps a streaming decoder per text request, so text work is off the engine's critical path.
+- Credits: each request gets `--buffer-tokens` (default 64) credits. The engine spends one per token. The frontend returns one (an `Ack`) each time the client reads a token. A slow reader therefore slows the engine instead of letting tokens pile up. If no ack arrives for `stall_timeout_s` (default 30 s), the request is cancelled and the stream ends with an error.
+- If the client leaves before the request ends, the frontend sends `Abort`. The engine removes a queued request or stops a running one before its next step.
+- Transport: ZMQ `PUSH`/`PULL` over `ipc://`. Chapter 5 uses ZMQ for the same hops. The engine's queue is an in-process FIFO, not a ZMQ queue.
+- Gaps: a non-streaming request is not checked for disconnects. The 503 path, the stall timeout and the abort path are not covered by automated tests; they need a live server to check. The aborted-before-arrival set in the engine is not pruned.
+
+### Text overhead
+
+Text handling adds two costs on the server: encoding the prompt (once per request, before the first token) and detokenizing (one decode of the whole output per token, so O(n²) per request). To measure the overhead, compare the two runs at the same concurrency:
+
+- At concurrency 1: overhead ≈ E2E p50 (completions) − E2E p50 (token). This is the cost users see end to end.
+- Expected per-request cost in isolation: `tokenizer_overhead` in the completions result file (`encode_ms_by_prompt_len`, `stream_detokenize_ms_per_request`, `stream_detokenize_us_per_token`, `full_decode_ms`). These are medians with no server or model running, so they show where the time goes; the A/B difference also includes JSON and SSE framing.
+- Where the cost lands now: tokenization runs in the tokenizer process and detokenization in the detokenizer process. Neither blocks the frontend's event loop or the engine's model step, but they still add latency to each request, and the detokenizer's work per token is on the request's path. At high concurrency, compare the completions and token runs at 16 and 64 to see whether the extra hops change queue wait (`queue_wait_p95_ms`).
+
 Each run gets its own folder, `results/stage-01-<commit>/`, which is committed so results can be compared across commits.
 
 To chart a result file:
@@ -78,15 +124,30 @@ impl/
   loader.py        build model + load safetensors weights
   sampling.py      next-token choice: greedy, or temperature / top-k / top-p
   generate.py      generation loop, no KV cache (stage 1); greedy is temperature 0
+  tokenizer.py     text <-> ids with the model's tokenizer; streaming detokenizer (stage 3)
+  server.py        frontend (HTTP): OpenAI-style /v1/completions and /v1/chat/completions, /generate; reply listener (stage 3)
+  pipeline/
+    messages.py    what the processes send each other (Tokenize, Request, Ack, Abort, Event)
+    engine.py      engine process: FIFO queue, one request at a time, credits, cancellation (no scheduler)
+    tokenizer_proc.py    tokenizer process
+    detokenizer.py       detokenizer process: one streaming decoder per text request
+    launch.py      addresses and process startup (spawn); control channel for the benchmark
 bench/
   workload.py      seeded synthetic prompts
   metrics.py       TTFT, ITL, E2E, tok/s from token timestamps
   run.py           benchmark CLI, writes results/<run>/result.json
+  client.py        closed-loop HTTP load generator (stage 3)
+  run_http.py      HTTP benchmark CLI, concurrency sweep (stage 3)
+  plot_http.py     charts for the HTTP result file (stage 3)
 tests/
   test_layers.py   CPU unit tests for the shared layers
   test_forward.py  logits vs Hugging Face (needs model, runs on CPU)
   test_golden.py   greedy outputs vs reference/golden.json (needs model)
   test_bench.py    benchmark metrics and workload (no model)
+  test_sampling.py sampler masks and distributions (no model)
+  test_server.py   full pipeline in threads over ipc: API shapes, output vs direct generate(), 503, one-token buffer (stand-in model, no weights)
+  test_generate_cancel.py  generate() stops when its cancel event is set (no weights)
+  test_detokenizer.py  streamed text deltas add up to the full decode (no weights)
 ```
 
 To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass built from `impl/layers.py`, then register it in `impl/models/__init__.py`.
@@ -95,4 +156,4 @@ To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass 
 
 - [x] Stage 1: forward pass and greedy generation, no KV cache
 - [x] Stage 2: sampling (temperature, top-k, top-p)
-- [ ] Stage 3: HTTP serving
+- [x] Stage 3: HTTP serving with streaming (concurrency sweep)
