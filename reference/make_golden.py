@@ -51,7 +51,8 @@ def main() -> None:
             input_ids=inputs.input_ids,           # (batch_size, prompt_len) int64
             attention_mask=inputs.attention_mask, # (batch_size, prompt_len) int64, same shape
             max_new_tokens=128,
-            do_sample=False ## greedy decoding
+            do_sample=False, ## greedy decoding
+            use_cache=False, # no KV cache, to match stage 1 (each step reruns the full sequence)
         )
 
         prompt_len = inputs["input_ids"].shape[1]  # number of prompt tokens
