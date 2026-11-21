@@ -5,6 +5,7 @@ generate() covers greedy (temperature=0) and sampling. greedy_generate() is the 
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
 
 import torch
@@ -25,6 +26,7 @@ def generate(
     seed: int = 0,
     eos_token_ids: Sequence[int] = (),
     on_token: Callable[[int], None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> list[int]:
     """input_ids: (1, prompt_len). Returns the new token ids.
 
@@ -38,6 +40,9 @@ def generate(
     on_token, if given, is called with each new token id as soon as it is known.
     The benchmark uses it to timestamp tokens. int() already syncs the GPU, so
     the timestamps reflect finished work.
+
+    cancel, if given, is checked before each step. Once set, generation stops
+    and the tokens so far are returned (the server sets it when a client leaves).
     """
     if input_ids.shape[0] != 1:
         raise ValueError("generate supports batch size 1 in stage 2")
@@ -52,6 +57,8 @@ def generate(
     ids = input_ids
     new_ids: list[int] = []
     for _ in range(max_new_tokens):
+        if cancel is not None and cancel.is_set():
+            break
         logits = model(ids, logits_to_keep=1)  # (1, 1, vocab): only the last position
         next_id = sample_token(
             logits[0, -1],
