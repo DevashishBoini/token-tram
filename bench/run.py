@@ -100,7 +100,10 @@ def main() -> None:
 
     cuda = args.device == "cuda"
     cfg = ModelConfig.from_pretrained(args.model)
+    load_start = time.perf_counter()
     model = load_model(args.model, device=args.device)
+    load_s = time.perf_counter() - load_start
+    cold_start = None  # recorded once, from the first request after loading
 
     configs = []
     for prompt_len in args.prompt_lens:
@@ -113,6 +116,20 @@ def main() -> None:
             count=args.warmup + args.requests,
             seed=args.seed,
         )
+        if cold_start is None:
+            # First request after loading: includes first-call costs (kernel setup,
+            # allocator growth). It is reported separately and is not a measured request.
+            first = run_one(model, reqs[0], args.device)
+            cold_start = {
+                "model_load_s": load_s,
+                "first_request_ttft_s": first.ttft,
+                "first_request_e2e_s": first.e2e,
+                "prompt_len": prompt_len,
+            }
+            print(
+                f"cold start: load {load_s:.2f} s | first request TTFT "
+                f"{first.ttft * 1000:.1f} ms | E2E {first.e2e:.2f} s"
+            )
         for req in reqs[: args.warmup]:
             run_one(model, req, args.device)  # warms up kernels; not measured
 
@@ -132,6 +149,7 @@ def main() -> None:
     result = {
         "environment": environment(args.device, args.model),
         "args": vars(args),
+        "cold_start": cold_start,
         "configs": configs,
     }
     args.out.mkdir(parents=True, exist_ok=True)
