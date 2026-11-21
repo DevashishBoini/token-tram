@@ -142,18 +142,36 @@ def main() -> None:
         summary = summarize(timings, wall)
         summary["prompt_len"] = prompt_len
         summary["output_len"] = args.output_len
+        summary["warmup_requests"] = args.warmup  # unmeasured, run before this configuration's timed requests
         summary["peak_memory_bytes"] = torch.cuda.max_memory_allocated() if cuda else None
         configs.append({"summary": summary, "requests": [asdict(t) for t in timings]})
         print(format_row(summary))
 
+    # Fixed settings and derived counts, so a result file says exactly what was run.
+    protocol = {
+        "concurrency": 1,  # requests run one at a time
+        "greedy": True,
+        "eos_disabled": True,  # every request generates exactly output_len tokens
+        "kv_cache": False,
+        "dtype": str(next(model.parameters()).dtype),
+        "workload": "random token ids, seeded",
+        "cold_start_requests": 1,
+        "warmup_requests_per_config": args.warmup,
+        "measured_requests_per_config": args.requests,
+        "prompt_lens": args.prompt_lens,
+        "total_requests_run": 1 + len(args.prompt_lens) * (args.warmup + args.requests),
+    }
     result = {
         "environment": environment(args.device, args.model),
+        "protocol": protocol,
         "args": vars(args),
         "cold_start": cold_start,
         "configs": configs,
     }
-    args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out / f"stage-{args.stage}-{result['environment']['git_commit']}.json"
+    # One folder per run: the JSON and the plots generated from it sit together.
+    run_dir = args.out / f"stage-{args.stage}-{result['environment']['git_commit']}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "result.json"
     path.write_text(json.dumps(result, indent=2, default=str))
     print(f"wrote {path}")
 
