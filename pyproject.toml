@@ -6,6 +6,10 @@ dependencies = [
     "torch",
     "transformers",
     "matplotlib",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "pyzmq",
 ]
 
 [dependency-groups]
