@@ -25,7 +25,7 @@ import torch
 from bench.metrics import RequestTiming, summarize
 from bench.workload import Request, make_requests
 from impl.config import ModelConfig
-from impl.generate import greedy_generate
+from impl.generate import generate
 from impl.loader import load_model
 
 
@@ -39,16 +39,22 @@ def git_commit() -> str:
         return "unknown"
 
 
-def run_one(model: torch.nn.Module, req: Request, device: str) -> RequestTiming:
+def run_one(
+    model: torch.nn.Module,
+    req: Request,
+    device: str,
+    sampling: dict,
+) -> RequestTiming:
     timing = RequestTiming(prompt_len=len(req.prompt_ids), start=time.perf_counter())
     ids = torch.tensor([req.prompt_ids], device=device)
     # eos_token_ids=() so every request produces exactly max_new_tokens tokens.
-    greedy_generate(
+    generate(
         model,
         ids,
         req.max_new_tokens,
         eos_token_ids=(),
         on_token=lambda _tok: timing.token_times.append(time.perf_counter()),
+        **sampling,
     )
     timing.finish()
     return timing
@@ -94,9 +100,18 @@ def main() -> None:
     parser.add_argument("--output-len", type=int, default=128)
     parser.add_argument("--requests", type=int, default=10, help="measured requests per prompt length")
     parser.add_argument("--warmup", type=int, default=2, help="unmeasured requests per prompt length")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=0, help="workload seed and sampling seed")
+    parser.add_argument("--temperature", type=float, default=0.0, help="0 = greedy")
+    parser.add_argument("--top-k", type=int, default=0, help="0 = disabled")
+    parser.add_argument("--top-p", type=float, default=1.0, help="1.0 = disabled")
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args()
+    sampling = {
+        "temperature": args.temperature,
+        "top_k": args.top_k,
+        "top_p": args.top_p,
+        "seed": args.seed,
+    }
 
     cuda = args.device == "cuda"
     cfg = ModelConfig.from_pretrained(args.model)
@@ -119,7 +134,7 @@ def main() -> None:
         if cold_start is None:
             # First request after loading: includes first-call costs (kernel setup,
             # allocator growth). It is reported separately and is not a measured request.
-            first = run_one(model, reqs[0], args.device)
+            first = run_one(model, reqs[0], args.device, sampling)
             cold_start = {
                 "model_load_s": load_s,
                 "first_request_ttft_s": first.ttft,
@@ -131,12 +146,12 @@ def main() -> None:
                 f"{first.ttft * 1000:.1f} ms | E2E {first.e2e:.2f} s"
             )
         for req in reqs[: args.warmup]:
-            run_one(model, req, args.device)  # warms up kernels; not measured
+            run_one(model, req, args.device, sampling)  # warms up kernels; not measured
 
         if cuda:
             torch.cuda.reset_peak_memory_stats()
         wall_start = time.perf_counter()
-        timings = [run_one(model, req, args.device) for req in reqs[args.warmup :]]
+        timings = [run_one(model, req, args.device, sampling) for req in reqs[args.warmup :]]
         wall = time.perf_counter() - wall_start
 
         summary = summarize(timings, wall)
@@ -150,7 +165,8 @@ def main() -> None:
     # Fixed settings and derived counts, so a result file says exactly what was run.
     protocol = {
         "concurrency": 1,  # requests run one at a time
-        "greedy": True,
+        "greedy": args.temperature == 0.0,
+        "sampling": sampling,  # temperature, top_k, top_p, seed; temperature 0 means greedy
         "eos_disabled": True,  # every request generates exactly output_len tokens
         "kv_cache": False,
         "dtype": str(next(model.parameters()).dtype),
