@@ -31,7 +31,7 @@ def greedy_generate(
     ids = input_ids
     new_ids: list[int] = []
     for _ in range(max_new_tokens):
-        logits = model(ids)  # (1, seq, vocab)
+        logits = model(ids, logits_to_keep=1)  # (1, 1, vocab): only the last position
         next_id = int(logits[0, -1].argmax())
         new_ids.append(next_id)
         if on_token is not None:

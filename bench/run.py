@@ -104,6 +104,8 @@ def main() -> None:
 
     configs = []
     for prompt_len in args.prompt_lens:
+        if cuda:
+            torch.cuda.empty_cache()  # release the previous configuration's cached blocks
         reqs = make_requests(
             vocab_size=cfg.vocab_size,
             prompt_len=prompt_len,
