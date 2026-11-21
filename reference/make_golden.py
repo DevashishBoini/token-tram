@@ -25,7 +25,7 @@ def main() -> None:
     prompts = json.loads(Path("reference/prompts.json").read_text())
     model_path = ensure_model()
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.float32).to(device)
+    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16).to(device)
     model.eval()
 
     print(f"Model {MODEL_REPO} loaded on {device}.")
