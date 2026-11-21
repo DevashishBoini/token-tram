@@ -47,6 +47,16 @@ It prints one line per prompt length (TTFT, ITL, E2E, output tok/s, peak memory)
 
 Results are git-ignored because they depend on the machine.
 
+To chart a result file:
+
+```bash
+poetry run python -m bench.plot results/stage-01-<commit>.json
+```
+
+This writes two PNG files next to it: `-itl.png` (inter-token latency against output token number, one line per prompt length) and `-latency.png` (TTFT and E2E p50 against prompt length).
+
+Matplotlib is a dependency. After pulling this change on a machine, run `poetry lock` and `poetry install` so `poetry.lock` includes it.
+
 ## Layout
 
 ```
