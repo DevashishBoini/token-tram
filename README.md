@@ -61,7 +61,10 @@ Stage 3 serves the model over HTTP and drives it at several concurrency levels. 
 poetry run python -m bench.run_http --api token --stage 03 --prompt-lens 128 256 --output-len 128 --concurrency 1 4 16 64
 poetry run python -m bench.run_http --api completions --stage 03 --prompt-lens 128 256 --output-len 128 --concurrency 1 4 16 64
 poetry run python -m bench.plot_http results/stage-03-completions-<commit>/result.json
+poetry run python -m bench.plot_compare results/stage-03-token-<commit>/result.json results/stage-03-completions-<commit>/result.json
 ```
+
+`plot_compare` writes `compare_e2e.png` (E2E p50 for each API) and `ttft_vs_queue.png` (TTFT against server-side queue wait) into `results/stage-03-compare/`.
 
 Each run writes `results/stage-03-<api>-<commit>/result.json`. Options: `--requests` (measured per configuration, default 64), `--warmup` (default 2), `--port` (default 8000). The result file records whether the served output matched direct generation for the first request, and the tokenizer timings for the completions run. The charts are `http_latency.png` and `http_throughput.png`.
 
