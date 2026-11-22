@@ -53,6 +53,16 @@ poetry run python -m bench.run --stage 02 --prompt-lens 128 256 512 --output-len
 
 Compare it with the stage 1 greedy run to measure the sampling overhead.
 
+KV cache (stage 4): decoding keeps the keys and values of every token so far, so each step runs the model on one new token. `--output-len` takes several values here, and the result folder records the protocol `kv_cache: true`. The baseline is the same code with the cache off (the stage 1 behaviour), so the comparison runs on the same commit:
+
+```bash
+poetry run python -m bench.run --stage 04 --prompt-lens 128 512 --output-len 64 256 1024
+poetry run python -m bench.run --stage 04-nocache --no-kv-cache --prompt-lens 128 512 --output-len 64 256 1024
+poetry run python -m bench.plot results/stage-04-<commit>/result.json
+```
+
+`bench.plot` writes `itl_vs_output.png` (mean ITL against output length, one line per prompt length) next to `itl.png` and `latency.png`. With the cache, ITL should stay flat as output grows. Without it, each step reruns the whole sequence, so ITL rises with length. Peak memory grows with the cache: about 112 KiB per token for Qwen3-0.6B in bf16 (2 × 28 layers × 8 KV heads × 128 head dim × 2 bytes), reserved for prompt + output.
+
 ## Serving benchmark (stage 3)
 
 Stage 3 serves the model over HTTP and drives it at several concurrency levels. The serving stack is four processes: the HTTP frontend, a tokenizer, the engine (which owns the model and runs one request at a time, FIFO), and a detokenizer. They talk over ZMQ `PUSH`/`PULL` sockets on local `ipc://` addresses. The benchmark runs the frontend on 127.0.0.1 and starts the others itself. Run from the repo root (on the GPU VM, ideally in tmux, since the concurrency-64 runs take several minutes). Run both APIs:
@@ -126,7 +136,8 @@ impl/
     __init__.py    REGISTRY: config.architectures[0] -> model class
   loader.py        build model + load safetensors weights
   sampling.py      next-token choice: greedy, or temperature / top-k / top-p
-  generate.py      generation loop, no KV cache (stage 1); greedy is temperature 0
+  kv_cache.py      preallocated per-layer keys and values for one request (stage 4)
+  generate.py      generation loop, KV cache on by default (use_cache=False is stage 1); greedy is temperature 0
   tokenizer.py     text <-> ids with the model's tokenizer; streaming detokenizer (stage 3)
   server.py        frontend (HTTP): OpenAI-style /v1/completions and /v1/chat/completions, /generate; reply listener (stage 3)
   pipeline/
@@ -151,6 +162,7 @@ tests/
   test_server.py   full pipeline in threads over ipc: API shapes, output vs direct generate(), 503, one-token buffer (stand-in model, no weights)
   test_generate_cancel.py  generate() stops when its cancel event is set (no weights)
   test_detokenizer.py  streamed text deltas add up to the full decode (no weights)
+  test_kv_cache.py     cached logits and tokens match the no-cache forward; chunked prefill; capacity (tiny random model)
 ```
 
 To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass built from `impl/layers.py`, then register it in `impl/models/__init__.py`.
@@ -160,3 +172,4 @@ To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass 
 - [x] Stage 1: forward pass and greedy generation, no KV cache
 - [x] Stage 2: sampling (temperature, top-k, top-p)
 - [x] Stage 3: HTTP serving with streaming (concurrency sweep)
+- [ ] Stage 4: KV cache (output 64/256/1024, cache on vs off)
