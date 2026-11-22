@@ -1,0 +1,84 @@
+"""Starting the pipeline: addresses, and the engine, tokenizer and detokenizer processes.
+
+The frontend (HTTP) runs in the caller's process. Processes use the "spawn" start method,
+so CUDA is initialized only in the engine process.
+"""
+
+from __future__ import annotations
+
+import multiprocessing as mp
+import tempfile
+import time
+from typing import Any
+
+from impl.pipeline.detokenizer import run_detokenizer
+from impl.pipeline.engine import run_engine
+from impl.pipeline.tokenizer_proc import run_tokenizer
+
+ADDRESS_NAMES = ("tokenize", "requests", "control", "events", "frontend")
+
+
+def make_addresses() -> dict[str, str]:
+    # ipc sockets are files; keep the directory short (macOS limits socket paths to ~104 bytes).
+    base = tempfile.mkdtemp(prefix="tt-", dir="/tmp")
+    return {name: f"ipc://{base}/{name}" for name in ADDRESS_NAMES}
+
+
+def _engine_main(model_path, device, eos, addrs, max_queue, buffer_tokens, stall_timeout_s, conn):
+    from impl.loader import load_model
+
+    start = time.perf_counter()
+    model = load_model(model_path, device=device)
+    conn.send(("ready", time.perf_counter() - start))
+    run_engine(model, device, eos, addrs, max_queue, buffer_tokens, stall_timeout_s, control_conn=conn)
+
+
+def _tokenizer_main(model_path, addrs):
+    from impl.tokenizer import Tokenizer
+
+    run_tokenizer(Tokenizer(model_path), addrs)
+
+
+def _detokenizer_main(model_path, addrs):
+    from impl.tokenizer import Tokenizer
+
+    run_detokenizer(Tokenizer(model_path), addrs)
+
+
+class Pipeline:
+    """The three child processes, plus a control channel to the engine (benchmark only)."""
+
+    def __init__(self, model_path: str, device: str, eos_token_ids, max_queue: int,
+                 buffer_tokens: int, stall_timeout_s: float):
+        self.addrs = make_addresses()
+        ctx = mp.get_context("spawn")
+        self._control, child_conn = ctx.Pipe()
+        self._procs = [
+            ctx.Process(target=_engine_main, daemon=True, args=(
+                model_path, device, tuple(eos_token_ids), self.addrs, max_queue,
+                buffer_tokens, stall_timeout_s, child_conn)),
+            ctx.Process(target=_tokenizer_main, args=(model_path, self.addrs), daemon=True),
+            ctx.Process(target=_detokenizer_main, args=(model_path, self.addrs), daemon=True),
+        ]
+
+    def start(self) -> float:
+        """Start the processes. Returns the engine's model load time in seconds."""
+        for proc in self._procs:
+            proc.start()
+        tag, load_s = self._control.recv()
+        assert tag == "ready", tag
+        return load_s
+
+    def call(self, *cmd: Any):
+        """Run one control command in the engine (only while the engine is idle)."""
+        self._control.send(cmd)
+        reply = self._control.recv()
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def stop(self) -> None:
+        for proc in self._procs:
+            proc.terminate()
+        for proc in self._procs:
+            proc.join(timeout=5)
