@@ -26,8 +26,12 @@ hf download Qwen/Qwen3-0.6B --local-dir weights/Qwen3-0.6B
 Run from the repo root:
 
 ```bash
-poetry run python reference/make_golden.py   # writes reference/golden.json
+poetry run python reference/make_golden.py   # writes both files below
 ```
+
+Two reference files, one per setting, so each test compares against the file for the path it runs:
+- `reference/golden_nocache.json`: Hugging Face with `use_cache=False` (the stage 1 path).
+- `reference/golden_cache.json`: Hugging Face with `use_cache=True` (the stage 4 path).
 
 ## Tests
 
@@ -156,7 +160,7 @@ bench/
 tests/
   test_layers.py   CPU unit tests for the shared layers
   test_forward.py  logits vs Hugging Face (needs model, runs on CPU)
-  test_golden.py   greedy outputs vs reference/golden.json (needs model)
+  test_golden.py   greedy outputs vs golden_nocache.json (use_cache=False) and golden_cache.json (use_cache=True) (needs model)
   test_bench.py    benchmark metrics and workload (no model)
   test_sampling.py sampler masks and distributions (no model)
   test_server.py   full pipeline in threads over ipc: API shapes, output vs direct generate(), 503, one-token buffer (stand-in model, no weights)

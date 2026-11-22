@@ -95,6 +95,7 @@ def greedy_generate(
     max_new_tokens: int,
     eos_token_ids: Sequence[int] = (),
     on_token: Callable[[int], None] | None = None,
+    use_cache: bool = True,
 ) -> list[int]:
     """Greedy decoding. Same as generate(temperature=0)."""
     return generate(
@@ -104,4 +105,5 @@ def greedy_generate(
         temperature=0.0,
         eos_token_ids=eos_token_ids,
         on_token=on_token,
+        use_cache=use_cache,
     )
