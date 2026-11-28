@@ -1,5 +1,11 @@
 # token-tram
-Mini inference engine (learning project)
+An LLM inference engine built to serve requests with high throughput, low cost per token, and latency that stays within an SLA under concurrent load.
+
+The engine is built stage by stage. Each stage adds one technique and is measured against the previous one, so every change has a number attached:
+
+- **Throughput:** more tokens per second per GPU, and more requests served concurrently.
+- **Cost:** less GPU memory and compute per generated token.
+- **Latency SLA:** time to first token and inter-token latency stay within target as load rises (p50, p95 and p99 are reported).
 
 Model: `Qwen/Qwen3-0.6B`
 
