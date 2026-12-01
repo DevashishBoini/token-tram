@@ -8,7 +8,7 @@ import torch
 from impl.loader import load_model
 
 MODEL_DIR = Path("weights/Qwen3-0.6B")
-GOLDEN = Path("reference/golden.json")
+GOLDEN = Path("reference/golden_nocache.json")  # same prompts as the cache reference
 # CPU on purpose: keeps the GPU free and runs one model at a time on small cards.
 DEVICE = "cpu"
 
