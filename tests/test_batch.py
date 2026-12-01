@@ -1,10 +1,14 @@
 """Continuous batching: batched decode must match one request at a time, and the scheduler's
 admission and step rules. Tiny random float32 model and no weights, so it runs on CPU."""
 
+import threading
+
 import torch
 
 from impl.config import ModelConfig
 from impl.models.qwen3 import Qwen3ForCausalLM
+from impl.pipeline.messages import Request
+from impl.scheduler import Job, Scheduler
 
 CFG = ModelConfig(
     architecture="Qwen3ForCausalLM",
@@ -120,3 +124,122 @@ def test_chunked_prefill_matches_whole_prompt():
     torch.testing.assert_close(
         model.decode_batch(nxt, [chunked])[0], model.decode_batch(nxt, [whole])[0],
         atol=1e-5, rtol=1e-5)
+
+
+# ----- scheduler (capacity is counted in token positions) -----
+
+def job(uid: str, prompt_len: int, max_new: int, credits: int = 4) -> Job:
+    req = Request(uid=uid, input_ids=[1] * prompt_len, max_new_tokens=max_new,
+                  sampling={"temperature": 0.0, "top_k": 0, "top_p": 1.0, "seed": 0},
+                  ignore_eos=True, text_mode=False)
+    return Job(request=req, enqueued_at=0.0, credits=credits, cancel_event=threading.Event())
+
+
+def test_admission_respects_max_batch():
+    s = Scheduler(max_batch=2, kv_budget_tokens=10**9, max_queue=10)
+    for uid in "abc":
+        assert s.submit(job(uid, 2, 2)) == "queued"
+    assert s.admit_next().request.uid == "a"
+    assert s.admit_next().request.uid == "b"
+    assert s.admit_next() is None  # batch full, c waits
+
+
+def test_admission_respects_kv_budget_and_is_fifo():
+    # each request reserves (prompt + max_new) positions; the budget is 25
+    s = Scheduler(max_batch=8, kv_budget_tokens=25, max_queue=10)
+    s.submit(job("a", 5, 5))  # 10
+    s.submit(job("b", 5, 5))  # 10
+    s.submit(job("c", 3, 3))  # 6: 20 + 6 = 26 does not fit
+    s.submit(job("d", 1, 1))  # 2: would fit (22), but it is behind c, so it must wait
+    assert s.admit_next().request.uid == "a"
+    assert s.admit_next().request.uid == "b"
+    assert s.admit_next() is None
+    assert s.reserved_tokens == 20
+
+
+def test_finished_request_frees_room_for_the_next():
+    s = Scheduler(max_batch=8, kv_budget_tokens=20, max_queue=10)
+    a, b = job("a", 5, 5), job("b", 5, 5)
+    s.submit(a)
+    s.submit(b)
+    assert s.admit_next() is a
+    assert s.admit_next() is b
+    s.submit(job("c", 5, 5))
+    assert s.admit_next() is None  # full
+    s.release(a)
+    assert s.admit_next().request.uid == "c"
+    assert s.reserved_tokens == 20
+
+
+def test_request_larger_than_budget_is_refused_at_submit():
+    s = Scheduler(max_batch=8, kv_budget_tokens=10, max_queue=10)
+    assert s.submit(job("big", 8, 8)) == "too_large"  # 16 positions never fit
+
+
+def test_full_queue_is_reported():
+    s = Scheduler(max_batch=1, kv_budget_tokens=10**9, max_queue=1)
+    assert s.submit(job("a", 1, 1)) == "queued"
+    assert s.submit(job("b", 1, 1)) == "full"
+
+
+def test_prefill_plan_splits_long_prompts_and_continues_them_first():
+    s = Scheduler(max_batch=8, kv_budget_tokens=10**9, max_queue=10)
+    a, b = job("a", 6, 2), job("b", 6, 2)
+    s.submit(a)
+    s.submit(b)
+    plan = s.next_prefill(10)
+    assert [(j.request.uid, n) for j, n in plan] == [("a", 6), ("b", 4)]  # b is split at the budget
+    a.prefilled += 6
+    b.prefilled += 4
+    assert a.decoding and not b.decoding  # a joins decode; b still has 2 prompt tokens to go
+
+    s.submit(job("c", 3, 2))
+    plan = s.next_prefill(10)
+    assert [(j.request.uid, n) for j, n in plan] == [("b", 2), ("c", 3)]  # b finishes before c is admitted
+
+
+def test_no_prefill_when_nothing_waits():
+    s = Scheduler(max_batch=8, kv_budget_tokens=10**9, max_queue=10)
+    assert s.next_prefill(10) == []
+
+
+def test_schedule_matches_worked_example():
+    """A and B arrive together, C after step 0. Two slots, prefill first, A asks for 2 tokens,
+    B for 5, C for 2. The trace must match the worked example in the scheduling notes."""
+    s = Scheduler(max_batch=2, kv_budget_tokens=10**9, max_queue=10)
+    a, b, c = job("A", 1, 2), job("B", 1, 5), job("C", 1, 2)
+    trace: list[tuple[str, list[str]]] = []
+
+    def prefill(plan):
+        names = [j.request.uid for j, _ in plan]
+        for j, n in plan:
+            j.prefilled += n
+            if j.decoding:  # a completed prompt yields its first token
+                j.count += 1
+        trace.append(("prefill", names))
+
+    def decode():
+        ready = [j for j in s.running if j.decoding]
+        trace.append(("decode", [j.request.uid for j in ready]))
+        for j in ready:
+            j.count += 1
+            if j.count >= j.request.max_new_tokens:
+                s.release(j)
+
+    s.submit(a)
+    s.submit(b)
+    plan = s.next_prefill(100)
+    prefill(plan)  # step 0
+    s.submit(c)  # C arrives after step 0
+    for _ in range(5):  # steps 1 to 5
+        plan = s.next_prefill(100)
+        prefill(plan) if plan else decode()
+
+    assert trace == [
+        ("prefill", ["A", "B"]),
+        ("decode", ["A", "B"]),
+        ("prefill", ["C"]),
+        ("decode", ["B", "C"]),
+        ("decode", ["B"]),
+        ("decode", ["B"]),
+    ]
