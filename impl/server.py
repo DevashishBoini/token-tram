@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -43,6 +44,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from impl.pipeline.messages import Abort, Ack, Event, Tokenize
+
+logger = logging.getLogger("token_tram.frontend")
 
 MODEL_NAME = "token-tram"
 
@@ -160,6 +163,10 @@ class Frontend:
         reader has taken it. Ends after the finish event."""
         while True:
             for ev in await self._take_batch(uid):
+                if ev.kind == "rejected":
+                    logger.warning("request %s rejected: the engine queue is full", uid)
+                elif ev.kind == "finish" and ev.error:
+                    logger.error("request %s ended with an error: %s (reason %s)", uid, ev.error, ev.reason)
                 yield ev
                 if ev.kind == "token":
                     await self.to_engine.send_pyobj(Ack(uid, 1))
@@ -190,6 +197,7 @@ class Frontend:
                         return
         finally:
             if not finished:
+                logger.info("request %s: the client left before the end; aborting it", uid)
                 await self.to_engine.send_pyobj(Abort(uid))
             self.end_user(uid)
 
