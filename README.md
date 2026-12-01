@@ -132,13 +132,13 @@ Workload: seeded random ids drawn from single-token ASCII pieces (`ascii_token_p
 Path: frontend → tokenizer → engine → detokenizer → frontend (`impl/pipeline/`).
 
 - Each request gets a uid, returned as `X-Request-Id` and used in the response `id` (`cmpl-<uid>`, `chatcmpl-<uid>`).
-- The frontend runs the Chapter 5 reply design: one shared listener takes every reply from the detokenizer and appends it to `ack_map[uid]`, then sets `event_map[uid]`. Each request waits on its event, clears it, swaps its list for an empty one, and yields what it took.
+- The frontend uses one shared reply listener: takes every reply from the detokenizer and appends it to `ack_map[uid]`, then sets `event_map[uid]`. Each request waits on its event, clears it, swaps its list for an empty one, and yields what it took.
 - Tokenizer: encodes the prompt (text or chat template) in its own process, so the frontend's event loop never blocks on it.
 - Engine: a FIFO queue (`--max-queue`, default 256). A full queue returns 503 with `Retry-After`. It runs one request at a time, with no scheduler. `X-Queue-Wait-Ms` gives the time from enqueue to start; the benchmark records it per request (`queue_wait_p50_ms`, `queue_wait_p95_ms` per config).
 - Detokenizer: a separate process keeps a streaming decoder per text request, so text work is off the engine's critical path.
 - Credits: each request gets `--buffer-tokens` (default 64) credits. The engine spends one per token. The frontend returns one (an `Ack`) each time the client reads a token. A slow reader therefore slows the engine instead of letting tokens pile up. If no ack arrives for `stall_timeout_s` (default 30 s), the request is cancelled and the stream ends with an error.
 - If the client leaves before the request ends, the frontend sends `Abort`. The engine removes a queued request or stops a running one before its next step.
-- Transport: ZMQ `PUSH`/`PULL` over `ipc://`. Chapter 5 uses ZMQ for the same hops. The engine's queue is an in-process FIFO, not a ZMQ queue.
+- Transport: ZMQ `PUSH`/`PULL` over `ipc://`. ZMQ carries the same hops. The engine's queue is an in-process FIFO, not a ZMQ queue.
 - Gaps: a non-streaming request is not checked for disconnects. The 503 path, the stall timeout and the abort path are not covered by automated tests; they need a live server to check. The aborted-before-arrival set in the engine is not pruned.
 
 ### Text overhead
