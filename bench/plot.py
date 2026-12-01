@@ -46,7 +46,7 @@ def plot_itl(configs: list[dict], path: Path) -> None:
             [n for n, _ in pts],
             [gap * 1000 for _, gap in pts],
             marker="o", markersize=3,
-            label=f"prompt {cfg['summary']['prompt_len']}, output {cfg['summary']['output_len']}",
+            label=f"prompt {cfg['summary']['prompt_len']} tokens",
         )
     ax.set_title("Inter-token latency vs output position")
     ax.set_xlabel("output token number")
@@ -59,43 +59,16 @@ def plot_itl(configs: list[dict], path: Path) -> None:
 
 
 def plot_latency(configs: list[dict], path: Path) -> None:
-    """TTFT and E2E p50 against prompt length, one pair of lines per output length."""
+    prompt_lens = [cfg["summary"]["prompt_len"] for cfg in configs]
     fig, ax = plt.subplots(figsize=(8, 4.5))
-    prompt_lens = sorted({cfg["summary"]["prompt_len"] for cfg in configs})
-    for out_len in sorted({cfg["summary"]["output_len"] for cfg in configs}):
-        rows = sorted((cfg["summary"] for cfg in configs if cfg["summary"]["output_len"] == out_len),
-                      key=lambda s: s["prompt_len"])
-        xs = [r["prompt_len"] for r in rows]
-        ax.plot(xs, [r["ttft_p50_s"] for r in rows], marker="o", label=f"TTFT p50, output {out_len}")
-        ax.plot(xs, [r["e2e_p50_s"] for r in rows], marker="o", label=f"E2E p50, output {out_len}")
+    ax.plot(prompt_lens, [cfg["summary"]["ttft_p50_s"] for cfg in configs],
+            marker="o", label="TTFT p50")
+    ax.plot(prompt_lens, [cfg["summary"]["e2e_p50_s"] for cfg in configs],
+            marker="o", label="E2E p50")
     ax.set_title("Latency vs prompt length")
     ax.set_xlabel("prompt length (tokens)")
     ax.set_ylabel("seconds")
     ax.set_xticks(prompt_lens)
-    ax.grid(alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-
-def plot_itl_vs_output(configs: list[dict], path: Path) -> None:
-    """Mean ITL against output length, one line per prompt length.
-
-    Stage 4's main check: with a KV cache this should stay flat as output grows.
-    Without one, the per-step cost rises with the sequence length.
-    """
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    for prompt_len in sorted({cfg["summary"]["prompt_len"] for cfg in configs}):
-        rows = sorted((cfg["summary"] for cfg in configs if cfg["summary"]["prompt_len"] == prompt_len),
-                      key=lambda s: s["output_len"])
-        rows = [r for r in rows if "itl_mean_s" in r]  # a 1-token output has no gaps
-        ax.plot([r["output_len"] for r in rows], [r["itl_mean_s"] * 1000 for r in rows],
-                marker="o", label=f"prompt {prompt_len}")
-    ax.set_title("Mean inter-token latency vs output length")
-    ax.set_xlabel("output length (tokens)")
-    ax.set_ylabel("mean ITL (ms)")
-    ax.set_xscale("log", base=2)
     ax.grid(alpha=0.3)
     ax.legend()
     fig.tight_layout()
@@ -112,11 +85,9 @@ def main() -> None:
     run_dir = args.result.parent
     itl_path = run_dir / "itl.png"
     latency_path = run_dir / "latency.png"
-    itl_vs_output_path = run_dir / "itl_vs_output.png"
     plot_itl(configs, itl_path)
     plot_latency(configs, latency_path)
-    plot_itl_vs_output(configs, itl_vs_output_path)
-    print(f"wrote {itl_path}\nwrote {latency_path}\nwrote {itl_vs_output_path}")
+    print(f"wrote {itl_path}\nwrote {latency_path}")
 
 
 if __name__ == "__main__":

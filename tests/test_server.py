@@ -26,12 +26,9 @@ VOCAB = 16
 class NextTokenModel(nn.Module):
     """Always predicts (last token + 1) mod VOCAB. Deterministic, no weights."""
 
-    def forward(self, input_ids, logits_to_keep=0, cache=None):
+    def forward(self, input_ids, logits_to_keep=0):
         last = input_ids[:, -logits_to_keep:] if logits_to_keep else input_ids
         return F.one_hot((last + 1) % VOCAB, VOCAB).float()
-
-    def new_cache(self, max_len):
-        return None  # stand-in has no real cache: generate() runs the no-cache path
 
 
 class FakeTokenizer:

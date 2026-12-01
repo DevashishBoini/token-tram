@@ -10,8 +10,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from impl.kv_cache import KVCache
-
 ACTIVATIONS = {"silu": F.silu, "gelu": F.gelu}
 
 
@@ -90,39 +88,8 @@ def naive_causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) ->
     return weights @ v  # weighted mix of the values
 
 
-def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, offset: int) -> torch.Tensor:
-    """Attention for new queries against all keys so far (cached ones included).
-
-    q: (b, heads, num_new, d) for the positions offset..offset+num_new-1.
-    k, v: (b, kv_heads, num_keys, d), with num_keys = offset + num_new. kv_heads divides heads.
-    enable_gqa=True makes the kernel map query head h to KV head h // (heads // kv_heads),
-    so each KV head serves its group of query heads. No expanded copy is written here.
-
-    Query i (at position offset+i) may see keys 0..offset+i. Three cases:
-
-      offset == 0             prefill, empty cache (or no cache at all).
-                              The new tokens are the only keys, so an ordinary causal
-                              mask (is_causal) is enough.
-      num_new == 1            decode step. The single new token is the last position,
-                              so it may see every key. No mask needed.
-      otherwise (offset > 0)  chunked prefill: a later chunk of a long prompt, after
-                              earlier chunks are cached. Each new token sees the whole
-                              cache plus the new tokens before it, so the mask is
-                              causal but shifted right by `offset`.
-    """
-    num_new, num_keys = q.shape[2], k.shape[2]
-    if offset == 0:  # prefill, empty cache: causal over the new tokens
-        return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
-    if num_new == 1:  # decode: one query, sees all keys
-        return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
-    # Chunked prefill. tril(diagonal=offset) keeps entry (i, j) when j <= i + offset:
-    # query i sees keys up to its own position. True = allowed, as SDPA expects.
-    mask = torch.ones(num_new, num_keys, dtype=torch.bool, device=q.device).tril(diagonal=offset)
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
-
-
 class Attention(nn.Module):
-    """Grouped-query self-attention. Reads and writes the KV cache when one is given."""
+    """Grouped-query self-attention over the whole sequence (no KV cache yet)."""
 
     def __init__(
         self,
@@ -148,20 +115,7 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(head_dim, rms_norm_eps) if qk_norm else None
         self.k_norm = RMSNorm(head_dim, rms_norm_eps) if qk_norm else None
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        cache: KVCache | None = None,
-        layer_idx: int = 0,
-    ) -> torch.Tensor:
-        """x: (b, s, hidden). cos/sin cover the positions of x (starting at cache.length).
-
-        With a cache, this step's keys and values are stored and attention runs over
-        everything cached. Only num_kv_heads heads are stored; the kernel shares each
-        KV head across its query heads (enable_gqa), so no expanded copy is made.
-        """
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         b, s, _ = x.shape
         q = self.q_proj(x).view(b, s, self.num_heads, self.head_dim)
         k = self.k_proj(x).view(b, s, self.num_kv_heads, self.head_dim)
@@ -174,14 +128,19 @@ class Attention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        if cache is None:
-            offset = 0
-            keys, values = k, v
-        else:
-            offset = cache.length
-            keys, values = cache.update(layer_idx, k, v)
+        # Each KV head serves a group of query heads: head i uses KV head i // group.
+        group = self.num_heads // self.num_kv_heads
+        # Optimization: repeat_interleave materializes `group` copies of k and v on every
+        # call, which doubles their memory for Qwen3 (2 query heads per KV head). That
+        # cancels the memory saving GQA is meant to give. Avoid it with
+        # F.scaled_dot_product_attention(..., enable_gqa=True) (PyTorch >= 2.5), which
+        # shares KV heads internally. Also, once a KV cache exists, only the
+        # num_kv_heads heads should be stored; expanding them at attention time
+        # would wipe out the cache savings.
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
 
-        out = attend(q, keys, values, offset)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         out = out.transpose(1, 2).reshape(b, s, self.num_heads * self.head_dim)
         return self.o_proj(out)
 
