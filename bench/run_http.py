@@ -38,7 +38,7 @@ from bench.metrics import percentile, summarize
 from bench.run import environment
 from bench.workload import ascii_token_pool, make_requests
 from impl.config import ModelConfig
-from impl.pipeline.launch import Pipeline
+from impl.pipeline.launch import Pipeline, setup_logging
 from impl.server import MODEL_NAME, create_app
 from impl.tokenizer import StreamDetokenizer, Tokenizer
 
@@ -124,6 +124,8 @@ def format_row(summary: dict) -> str:
         f"E2E p50 {summary['e2e_p50_s']:7.2f} s | p95 {summary['e2e_p95_s']:7.2f} s | "
         f"TTFT p50 {summary['ttft_p50_s'] * 1000:8.1f} ms | "
         f"{summary['request_per_s']:6.3f} req/s | {summary['output_tok_per_s']:7.1f} tok/s | "
+        f"decode batch {summary['engine']['avg_decode_batch']:5.2f} (max {summary['engine']['max_decode_batch']}) | "
+        f"prefill steps {summary['engine']['prefill_steps']:5d} | chunks {summary['engine']['chunked_pieces']} | "
         f"peak {mem_text}"
     )
 
@@ -137,7 +139,18 @@ def main() -> None:
     parser.add_argument("--model", default="weights/Qwen3-0.6B")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--prompt-lens", type=int, nargs="+", default=[128, 256])
-    parser.add_argument("--output-len", type=int, default=128)
+    parser.add_argument("--output-len", type=int, default=128, help="fixed output length per request")
+    parser.add_argument("--output-min", type=int, default=None,
+                        help="with --output-max: each request's output length is drawn from [min, max]")
+    parser.add_argument("--output-max", type=int, default=None)
+    parser.add_argument("--max-batch", type=int, default=16,
+                        help="most requests decoded together in one step (continuous batching)")
+    parser.add_argument("--kv-budget-gib", type=float, default=1.0,
+                        help="KV cache memory the engine may reserve across running requests")
+    parser.add_argument("--prefill-token-budget", type=int, default=1024,
+                        help="prompt tokens one prefill step may process; longer prompts are chunked")
+    parser.add_argument("--no-overlap", action="store_true",
+                        help="read each decode step's tokens before launching the next (the baseline)")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 16, 64])
     parser.add_argument("--requests", type=int, default=64, help="measured requests per configuration")
     parser.add_argument("--warmup", type=int, default=2, help="unmeasured requests per configuration")
@@ -149,6 +162,11 @@ def main() -> None:
                         help="unread tokens a request may hold before generation waits for its reader")
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args()
+    setup_logging()
+    if (args.output_min is None) != (args.output_max is None):
+        parser.error("--output-min and --output-max must be given together")
+    if args.output_min is not None and args.output_min > args.output_max:
+        parser.error("--output-min must not exceed --output-max")
 
     cuda = args.device == "cuda"
     cfg = ModelConfig.from_pretrained(args.model)
@@ -156,17 +174,21 @@ def main() -> None:
 
     # Same ids for both APIs: single-token ASCII pieces, so the text round-trips.
     pool = ascii_token_pool(tokenizer, cfg.vocab_size)
+    output_range = (args.output_min, args.output_max) if args.output_min is not None else None
+    output_label = f"{args.output_min}-{args.output_max}" if output_range else args.output_len
     workloads = {
         prompt_len: make_requests(
             vocab_size=cfg.vocab_size, prompt_len=prompt_len, output_len=args.output_len,
-            count=args.warmup + args.requests, seed=args.seed, pool=pool,
+            count=args.warmup + args.requests, seed=args.seed, pool=pool, output_range=output_range,
         )
         for prompt_len in args.prompt_lens
     }
 
     # The engine, tokenizer and detokenizer run as separate processes; the frontend (HTTP) runs here.
     pipeline = Pipeline(args.model, args.device, cfg.eos_token_ids, args.max_queue,
-                        args.buffer_tokens, stall_timeout_s=30.0)
+                        args.buffer_tokens, stall_timeout_s=30.0, max_batch=args.max_batch,
+                        kv_budget_bytes=int(args.kv_budget_gib * 2**30),
+                        prefill_token_budget=args.prefill_token_budget, overlap=not args.no_overlap)
     load_s = pipeline.start()
     server, thread = start_server(create_app(pipeline.addrs), args.port)
     base_url = f"http://127.0.0.1:{args.port}"
@@ -184,7 +206,8 @@ def main() -> None:
               f"| E2E {cold.timing.e2e:.2f} s")
 
         # Correctness: the served output must equal direct generation for the same prompt.
-        direct_ids = direct_token_ids(args.api, first_item, tokenizer, pipeline, args.output_len)
+        first_req = workloads[args.prompt_lens[0]][0]
+        direct_ids = direct_token_ids(args.api, first_item, tokenizer, pipeline, first_req.max_new_tokens)
         expected = direct_ids if args.api == "token" else tokenizer.decode(direct_ids)
         served_matches_direct = cold.output == expected
         print(f"served output matches direct generate(): {served_matches_direct}")
@@ -205,11 +228,13 @@ def main() -> None:
                 asyncio.run(run_load(base_url, items[: args.warmup], 1))  # warmup, not measured
                 if cuda:
                     pipeline.call("reset_peak")
+                pipeline.call("reset_stats")  # step statistics cover the measured requests only
                 replies, wall = asyncio.run(run_load(base_url, items[args.warmup :], concurrency))
+                engine_stats = pipeline.call("stats")
                 timings = [r.timing for r in replies]
                 summary = summarize(timings, wall)
                 summary["prompt_len"] = prompt_len
-                summary["output_len"] = args.output_len
+                summary["output_len"] = output_label
                 summary["concurrency"] = concurrency
                 summary["warmup_requests"] = args.warmup
                 summary["peak_memory_bytes"] = pipeline.call("peak") if cuda else None  # engine process
@@ -222,7 +247,9 @@ def main() -> None:
                 waits = [r.queue_wait_ms for r in replies]
                 summary["queue_wait_p50_ms"] = percentile(waits, 50)
                 summary["queue_wait_p95_ms"] = percentile(waits, 95)
-                configs.append({"summary": summary, "requests": [
+                # Engine step statistics: what each step was, and the batch sizes it reached.
+                summary["engine"] = engine_stats["summary"]
+                configs.append({"summary": summary, "engine_steps": engine_stats["steps"], "requests": [
                     {**asdict(r.timing), "request_id": r.request_id, "queue_wait_ms": r.queue_wait_ms}
                     for r in replies
                 ]})
@@ -235,13 +262,19 @@ def main() -> None:
     protocol = {
         "api": args.api,
         "greedy": True,
-        "eos_disabled": True,  # every request generates exactly output_len tokens
-        "kv_cache": False,
+        "eos_disabled": True,  # every request generates exactly its output length (ignore_eos)
+        "output_len": output_label,  # a fixed number, or "min-max" when each request's length is drawn
+        "kv_cache": True,
+        "step_tracing": "per configuration: step counts and batch sizes in summary.engine; every step in engine_steps",
+        "max_batch": args.max_batch,
+        "kv_budget_gib": args.kv_budget_gib,
+        "prefill_token_budget": args.prefill_token_budget,
+        "overlap_schedule": not args.no_overlap,
         "dtype": "bfloat16 (impl.loader default)",
         "transport": "HTTP/1.1 on 127.0.0.1 (uvicorn + FastAPI); "
                      + ("NDJSON token stream" if args.api == "token" else "SSE, OpenAI completions shape"),
         "processes": "frontend (HTTP), tokenizer, engine (FIFO, one request at a time), detokenizer; ZMQ PUSH/PULL over ipc",
-        "engine": "FIFO queue, one request at a time",
+        "engine": "continuous batching: each step is a prefill step (FIFO admission in token positions, token budget, chunked long prompts, packed) or a decode step over all decoding requests, never both; prefill goes first; steps overlap with the host reading the previous step (see overlap_schedule)",
         "max_queue": args.max_queue,
         "buffer_tokens": args.buffer_tokens,
         "workload": "seeded random single-token ASCII ids; completions send them decoded to text",
