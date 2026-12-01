@@ -1,6 +1,8 @@
-"""Generation loops. Stage 1: decoding with no KV cache (each step reruns the full sequence).
+"""Generation loop. Stage 4: decoding with a KV cache (each step computes only the new token).
 
-generate() covers greedy (temperature=0) and sampling. greedy_generate() is the greedy case.
+generate() covers greedy (temperature=0) and sampling. use_cache=False gives the stage 1
+behaviour (each step reruns the full sequence), kept for comparison. greedy_generate() is
+the greedy case.
 """
 
 from __future__ import annotations
@@ -27,12 +29,17 @@ def generate(
     eos_token_ids: Sequence[int] = (),
     on_token: Callable[[int], None] | None = None,
     cancel: threading.Event | None = None,
+    use_cache: bool = True,
 ) -> list[int]:
     """input_ids: (1, prompt_len). Returns the new token ids.
 
     temperature=0 is greedy decoding. Otherwise each token is sampled with the given
     temperature, top_k and top_p. seed fixes the random draws, so the same call
     gives the same tokens.
+
+    use_cache=True keeps keys and values for every token so far, so each step runs
+    the model on the one new token. use_cache=False reruns the whole sequence each
+    step (stage 1). Both give the same tokens; only the cost differs.
 
     Like Hugging Face generate(), the EOS token is included in the output when
     it is produced, and generation stops there.
@@ -54,12 +61,14 @@ def generate(
         raise ValueError("top_p must be in (0, 1]")
 
     generator = torch.Generator(device=input_ids.device).manual_seed(seed)
-    ids = input_ids
+    # The cache holds every position this call can reach: the prompt plus max_new_tokens.
+    cache = model.new_cache(input_ids.shape[1] + max_new_tokens) if use_cache else None
+    ids = input_ids  # first step: the whole prompt; later steps: only the newest token
     new_ids: list[int] = []
     for _ in range(max_new_tokens):
         if cancel is not None and cancel.is_set():
             break
-        logits = model(ids, logits_to_keep=1)  # (1, 1, vocab): only the last position
+        logits = model(ids, logits_to_keep=1, cache=cache)  # (1, 1, vocab): last position only
         next_id = sample_token(
             logits[0, -1],
             temperature=temperature,
@@ -73,7 +82,10 @@ def generate(
         if next_id in eos_token_ids:
             break
         next_tensor = torch.tensor([[next_id]], dtype=ids.dtype, device=ids.device)
-        ids = torch.cat([ids, next_tensor], dim=1)
+        if cache is not None:
+            ids = next_tensor  # the earlier tokens are already in the cache
+        else:
+            ids = torch.cat([ids, next_tensor], dim=1)
     return new_ids
 
 
@@ -83,6 +95,7 @@ def greedy_generate(
     max_new_tokens: int,
     eos_token_ids: Sequence[int] = (),
     on_token: Callable[[int], None] | None = None,
+    use_cache: bool = True,
 ) -> list[int]:
     """Greedy decoding. Same as generate(temperature=0)."""
     return generate(
@@ -92,4 +105,5 @@ def greedy_generate(
         temperature=0.0,
         eos_token_ids=eos_token_ids,
         on_token=on_token,
+        use_cache=use_cache,
     )
