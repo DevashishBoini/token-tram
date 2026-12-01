@@ -4,7 +4,12 @@ Run from the repo root, for example on the GPU VM:
 
     poetry run python -m bench.run --stage 01 --prompt-lens 128 512 --output-len 128
 
-Each prompt length gets unmeasured warmup requests, then measured requests.
+Stage 4 (KV cache) sweeps output lengths too, and --no-kv-cache gives the stage 1 baseline:
+
+    poetry run python -m bench.run --stage 04 --prompt-lens 128 512 --output-len 64 256 1024
+    poetry run python -m bench.run --stage 04-nocache --no-kv-cache --prompt-lens 128 512 --output-len 64 256 1024
+
+Each (output length, prompt length) config gets unmeasured warmup requests, then measured requests.
 Peak memory includes the model weights, since they are allocated before the
 peak counter is reset.
 """
@@ -44,6 +49,7 @@ def run_one(
     req: Request,
     device: str,
     sampling: dict,
+    use_cache: bool = True,
 ) -> RequestTiming:
     timing = RequestTiming(prompt_len=len(req.prompt_ids), start=time.perf_counter())
     ids = torch.tensor([req.prompt_ids], device=device)
@@ -54,6 +60,7 @@ def run_one(
         req.max_new_tokens,
         eos_token_ids=(),
         on_token=lambda _tok: timing.token_times.append(time.perf_counter()),
+        use_cache=use_cache,
         **sampling,
     )
     timing.finish()
@@ -82,6 +89,7 @@ def format_row(summary: dict) -> str:
     mem_text = f"{mem / 2**30:.2f} GiB" if mem is not None else "n/a"
     return (
         f"prompt {summary['prompt_len']:>4} | "
+        f"output {summary['output_len']:>4} | "
         f"TTFT p50 {summary['ttft_p50_s'] * 1000:8.1f} ms | "
         f"ITL mean {summary.get('itl_mean_s', 0) * 1000:7.2f} ms | "
         f"E2E p50 {summary['e2e_p50_s']:7.2f} s | "
@@ -97,7 +105,10 @@ def main() -> None:
     parser.add_argument("--model", default="weights/Qwen3-0.6B")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--prompt-lens", type=int, nargs="+", default=[128, 512])
-    parser.add_argument("--output-len", type=int, default=128)
+    parser.add_argument("--output-len", type=int, nargs="+", default=[128],
+                        help="generated tokens per request; one or more values")
+    parser.add_argument("--no-kv-cache", action="store_true",
+                        help="rerun the whole sequence each step (stage 1 behaviour)")
     parser.add_argument("--requests", type=int, default=10, help="measured requests per prompt length")
     parser.add_argument("--warmup", type=int, default=2, help="unmeasured requests per prompt length")
     parser.add_argument("--seed", type=int, default=0, help="workload seed and sampling seed")
@@ -120,47 +131,51 @@ def main() -> None:
     load_s = time.perf_counter() - load_start
     cold_start = None  # recorded once, from the first request after loading
 
+    use_cache = not args.no_kv_cache
+    print(f"KV cache {'on' if use_cache else 'off'} | output lengths {args.output_len} | "
+          f"prompt lengths {args.prompt_lens} | {args.requests} measured, {args.warmup} warmup per config")
     configs = []
-    for prompt_len in args.prompt_lens:
-        if cuda:
-            torch.cuda.empty_cache()  # release the previous configuration's cached blocks
-        reqs = make_requests(
-            vocab_size=cfg.vocab_size,
-            prompt_len=prompt_len,
-            output_len=args.output_len,
-            count=args.warmup + args.requests,
-            seed=args.seed,
-        )
-        if cold_start is None:
-            # First request after loading: includes first-call costs (kernel setup,
-            # allocator growth). It is reported separately and is not a measured request.
-            first = run_one(model, reqs[0], args.device, sampling)
-            cold_start = {
-                "model_load_s": load_s,
-                "first_request_ttft_s": first.ttft,
-                "first_request_e2e_s": first.e2e,
-                "prompt_len": prompt_len,
-            }
-            print(
-                f"cold start: load {load_s:.2f} s | first request TTFT "
-                f"{first.ttft * 1000:.1f} ms | E2E {first.e2e:.2f} s"
+    for output_len in args.output_len:
+        for prompt_len in args.prompt_lens:
+            if cuda:
+                torch.cuda.empty_cache()  # release the previous configuration's cached blocks
+            reqs = make_requests(
+                vocab_size=cfg.vocab_size,
+                prompt_len=prompt_len,
+                output_len=output_len,
+                count=args.warmup + args.requests,
+                seed=args.seed,
             )
-        for req in reqs[: args.warmup]:
-            run_one(model, req, args.device, sampling)  # warms up kernels; not measured
+            if cold_start is None:
+                # First request after loading: includes first-call costs (kernel setup,
+                # allocator growth). It is reported separately and is not a measured request.
+                first = run_one(model, reqs[0], args.device, sampling, use_cache)
+                cold_start = {
+                    "model_load_s": load_s,
+                    "first_request_ttft_s": first.ttft,
+                    "first_request_e2e_s": first.e2e,
+                    "prompt_len": prompt_len,
+                }
+                print(
+                    f"cold start: load {load_s:.2f} s | first request TTFT "
+                    f"{first.ttft * 1000:.1f} ms | E2E {first.e2e:.2f} s"
+                )
+            for req in reqs[: args.warmup]:
+                run_one(model, req, args.device, sampling, use_cache)  # warms up kernels; not measured
 
-        if cuda:
-            torch.cuda.reset_peak_memory_stats()
-        wall_start = time.perf_counter()
-        timings = [run_one(model, req, args.device, sampling) for req in reqs[args.warmup :]]
-        wall = time.perf_counter() - wall_start
+            if cuda:
+                torch.cuda.reset_peak_memory_stats()
+            wall_start = time.perf_counter()
+            timings = [run_one(model, req, args.device, sampling, use_cache) for req in reqs[args.warmup :]]
+            wall = time.perf_counter() - wall_start
 
-        summary = summarize(timings, wall)
-        summary["prompt_len"] = prompt_len
-        summary["output_len"] = args.output_len
-        summary["warmup_requests"] = args.warmup  # unmeasured, run before this configuration's timed requests
-        summary["peak_memory_bytes"] = torch.cuda.max_memory_allocated() if cuda else None
-        configs.append({"summary": summary, "requests": [asdict(t) for t in timings]})
-        print(format_row(summary))
+            summary = summarize(timings, wall)
+            summary["prompt_len"] = prompt_len
+            summary["output_len"] = output_len
+            summary["warmup_requests"] = args.warmup  # unmeasured, run before this configuration's timed requests
+            summary["peak_memory_bytes"] = torch.cuda.max_memory_allocated() if cuda else None
+            configs.append({"summary": summary, "requests": [asdict(t) for t in timings]})
+            print(format_row(summary))
 
     # Fixed settings and derived counts, so a result file says exactly what was run.
     protocol = {
@@ -168,14 +183,16 @@ def main() -> None:
         "greedy": args.temperature == 0.0,
         "sampling": sampling,  # temperature, top_k, top_p, seed; temperature 0 means greedy
         "eos_disabled": True,  # every request generates exactly output_len tokens
-        "kv_cache": False,
+        "kv_cache": use_cache,
         "dtype": str(next(model.parameters()).dtype),
         "workload": "random token ids, seeded",
         "cold_start_requests": 1,
         "warmup_requests_per_config": args.warmup,
         "measured_requests_per_config": args.requests,
         "prompt_lens": args.prompt_lens,
-        "total_requests_run": 1 + len(args.prompt_lens) * (args.warmup + args.requests),
+        "output_lens": args.output_len,
+        "total_requests_run": 1 + len(args.prompt_lens) * len(args.output_len)
+        * (args.warmup + args.requests),
     }
     result = {
         "environment": environment(args.device, args.model),

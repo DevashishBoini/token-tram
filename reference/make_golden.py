@@ -1,4 +1,9 @@
-"""Generate greedy reference outputs with Hugging Face and save them to golden.json."""
+"""Generate greedy reference outputs with Hugging Face, once without and once with the KV cache.
+
+Writes two files, so each test compares against the file for the setting it runs:
+  reference/golden_nocache.json  use_cache=False: each step reruns the full sequence (stage 1)
+  reference/golden_cache.json    use_cache=True: HF's default, keys and values kept (stage 4)
+"""
 
 import json
 from pathlib import Path
@@ -10,6 +15,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 MODEL_REPO = "Qwen/Qwen3-0.6B"  # Hugging Face repo to download from
 MODEL = Path("weights/Qwen3-0.6B")  # local folder, git-ignored
 device = "cuda" if torch.cuda.is_available() else "cpu"
+OUTPUTS = {False: Path("reference/golden_nocache.json"), True: Path("reference/golden_cache.json")}
 
 
 def ensure_model(path: Path = MODEL, repo_id: str = MODEL_REPO) -> Path:
@@ -21,16 +27,7 @@ def ensure_model(path: Path = MODEL, repo_id: str = MODEL_REPO) -> Path:
     return path
 
 
-def main() -> None:
-    prompts = json.loads(Path("reference/prompts.json").read_text())
-    model_path = ensure_model()
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16).to(device)
-    model.eval()
-
-    print(f"Model {MODEL_REPO} loaded on {device}.")
-    print(f"Generating {len(prompts)} reference outputs with {MODEL_REPO}...")
-
+def generate_cases(prompts, tokenizer, model, use_cache: bool) -> list[dict]:
     results = []
     for prompt in prompts:
         # inputs["input_ids"]:      (batch_size, prompt_len)  token IDs of the prompt
@@ -48,12 +45,12 @@ def main() -> None:
             # output: (batch_size, prompt_len + new_len), where new_len <= max_new_tokens
             # (prompt tokens followed by generated tokens; stops early at EOS)
             output = model.generate(
-            input_ids=inputs.input_ids,           # (batch_size, prompt_len) int64
-            attention_mask=inputs.attention_mask, # (batch_size, prompt_len) int64, same shape
-            max_new_tokens=128,
-            do_sample=False, ## greedy decoding
-            use_cache=False, # no KV cache, to match stage 1 (each step reruns the full sequence)
-        )
+                input_ids=inputs.input_ids,           # (batch_size, prompt_len) int64
+                attention_mask=inputs.attention_mask, # (batch_size, prompt_len) int64, same shape
+                max_new_tokens=128,
+                do_sample=False,  # greedy decoding
+                use_cache=use_cache,
+            )
 
         prompt_len = inputs["input_ids"].shape[1]  # number of prompt tokens
         # output[0, prompt_len:] -> (new_len,) -> plain list of new_len ints
@@ -66,9 +63,22 @@ def main() -> None:
             "output_ids": new_ids,  # list of new_len ints
             "text": tokenizer.decode(new_ids, skip_special_tokens=True),
         })
+    return results
 
-    Path("reference/golden.json").write_text(json.dumps(results, indent=2))
-    print(f"wrote {len(results)} cases to golden.json")
+
+def main() -> None:
+    prompts = json.loads(Path("reference/prompts.json").read_text())
+    model_path = ensure_model()
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16).to(device)
+    model.eval()
+
+    print(f"Model {MODEL_REPO} loaded on {device}.")
+    for use_cache, path in OUTPUTS.items():
+        print(f"Generating {len(prompts)} reference outputs, use_cache={use_cache}...")
+        results = generate_cases(prompts, tokenizer, model, use_cache)
+        path.write_text(json.dumps(results, indent=2))
+        print(f"wrote {len(results)} cases to {path}")
 
 
 if __name__ == "__main__":
