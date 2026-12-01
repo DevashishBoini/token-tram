@@ -187,6 +187,88 @@ class Attention(nn.Module):
         return self.o_proj(out)
 
 
+    def forward_batch(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        caches: list[KVCache],
+        layer_idx: int,
+    ) -> torch.Tensor:
+        """Decode step for a batch of requests, one new token each (continuous batching).
+
+        x: (B, 1, hidden), one row per request. cos/sin: (B, 1, 1, head_dim), each row at
+        its own position (the request's cache length). caches[i] belongs to row i.
+
+        The projections and the MLP run once over all B rows, which is where batching
+        saves time. Attention is per row: each row writes its key and value into its own
+        cache and attends over it, because the requests have different lengths.
+        """
+        b = x.shape[0]
+        q = self.q_proj(x).view(b, 1, self.num_heads, self.head_dim)
+        k = self.k_proj(x).view(b, 1, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(x).view(b, 1, self.num_kv_heads, self.head_dim)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))  # (B, heads, 1, head_dim)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        outs = []
+        for i, cache in enumerate(caches):
+            offset = cache.length  # this row's position: where its new token goes
+            keys, values = cache.update(layer_idx, k[i : i + 1], v[i : i + 1])
+            outs.append(attend(q[i : i + 1], keys, values, offset))
+        out = torch.cat(outs, dim=0)  # (B, heads, 1, head_dim)
+        out = out.transpose(1, 2).reshape(b, 1, self.num_heads * self.head_dim)
+        return self.o_proj(out)
+
+
+    def forward_packed(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        caches: list[KVCache],
+        lengths: list[int],
+        layer_idx: int,
+    ) -> torch.Tensor:
+        """Prefill for several requests (or prompt chunks) packed into one sequence.
+
+        x: (1, T, hidden), where T = sum(lengths). Request i owns the next lengths[i] positions.
+        cos/sin: (T, head_dim), each position at its own offset (the request's cache length
+        plus its index in the chunk). caches[i] stores request i's keys and values.
+
+        The projections and MLP run once over all T tokens. Attention is per segment, since
+        each segment attends only to its own request's cache.
+        """
+        _, t, _ = x.shape
+        q = self.q_proj(x).view(1, t, self.num_heads, self.head_dim)
+        k = self.k_proj(x).view(1, t, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(x).view(1, t, self.num_kv_heads, self.head_dim)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        q, k, v = (tensor.transpose(1, 2) for tensor in (q, k, v))  # (1, heads, T, head_dim)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        outs = []
+        start = 0
+        for cache, n in zip(caches, lengths):
+            offset = cache.length  # where this segment starts in its request
+            seg = slice(start, start + n)
+            keys, values = cache.update(layer_idx, k[:, :, seg], v[:, :, seg])
+            outs.append(attend(q[:, :, seg], keys, values, offset))
+            start += n
+        out = torch.cat(outs, dim=2)  # (1, heads, T, head_dim)
+        out = out.transpose(1, 2).reshape(1, t, self.num_heads * self.head_dim)
+        return self.o_proj(out)
+
+
 class GatedMLP(nn.Module):
     """SwiGLU-style MLP: down(act(gate(x)) * up(x))."""
 
