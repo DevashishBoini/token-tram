@@ -59,11 +59,38 @@ Compare it with the stage 1 greedy run to measure the sampling overhead.
 
 KV cache (stage 4): decoding keeps the keys and values of every token so far, so each step runs the model on one new token. `--output-len` takes several values here, and the result folder records the protocol `kv_cache: true`. The baseline is the same code with the cache off (the stage 1 behaviour), so the comparison runs on the same commit:
 
+Correctness gate first. Golden references exist for both settings (`reference/golden_nocache.json`, `reference/golden_cache.json`), and `tests/test_golden.py` checks each against the path it names. Benchmark numbers only count once these pass:
+
+```bash
+poetry run pytest tests/test_golden.py -v
+poetry run pytest tests/ -v
+```
+
+Benchmark, cache on and then off, on the same commit and workload:
+
 ```bash
 poetry run python -m bench.run --stage 04 --prompt-lens 128 512 --output-len 64 256 1024
 poetry run python -m bench.run --stage 04-nocache --no-kv-cache --prompt-lens 128 512 --output-len 64 256 1024
-poetry run python -m bench.plot results/stage-04-<commit>/result.json
 ```
+
+Each run writes `results/stage-04-<commit>/result.json` and `results/stage-04-nocache-<commit>/result.json`, so the two never overwrite each other. Each log line gives the output length, TTFT, ITL, E2E, tok/s and peak memory.
+
+Per-run charts:
+
+```bash
+poetry run python -m bench.plot results/stage-04-<commit>/result.json
+poetry run python -m bench.plot results/stage-04-nocache-<commit>/result.json
+```
+
+Cache vs no-cache comparison (table on stdout, charts in `results/stage-04-compare/`):
+
+```bash
+poetry run python -m bench.compare_kv \
+    results/stage-04-<commit>/result.json \
+    results/stage-04-nocache-<commit>/result.json
+```
+
+`compare_kv` reads each file's `protocol.kv_cache` flag, so the argument order does not matter. It writes `kv_itl.png` (mean ITL, cache solid, no cache dashed) and `kv_memory.png` (peak memory, same styles), and prints the E2E speedup per configuration.
 
 `bench.plot` writes `itl_vs_output.png` (mean ITL against output length, one line per prompt length) next to `itl.png` and `latency.png`. With the cache, ITL should stay flat as output grows. Without it, each step reruns the whole sequence, so ITL rises with length. Peak memory grows with the cache: about 112 KiB per token for Qwen3-0.6B in bf16 (2 × 28 layers × 8 KV heads × 128 head dim × 2 bytes), reserved for prompt + output.
 
