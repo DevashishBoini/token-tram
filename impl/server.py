@@ -13,7 +13,7 @@ Extensions: top_k and ignore_eos.
 Pipeline (see impl/pipeline/):
   frontend -> tokenizer -> engine -> detokenizer -> frontend
 
-Replies are dispatched the way the Chapter 5 design does it:
+Replies are dispatched through one shared listener:
   - one shared listener takes every reply from the detokenizer (ZMQ) and appends it
     to ack_map[uid], then sets event_map[uid];
   - each request waits on its event, clears it, swaps its list for an empty one, and
@@ -147,7 +147,7 @@ class Frontend:
         self.event_map.pop(uid, None)
 
     async def _take_batch(self, uid: str) -> list[Event]:
-        """Wait until replies arrive, then take them all: wait, clear, swap (Chapter 5 diagram)."""
+        """Wait until replies arrive, then take them all: wait, clear, swap."""
         event = self.event_map[uid]
         await event.wait()
         event.clear()
