@@ -91,6 +91,7 @@ def naive_causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) ->
 
 
 def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, offset: int) -> torch.Tensor:
+    ## TODO : can this be memory optimised? Like could we have smaller Q,K,V instead of (seq, seq) because half of it is masked out?
     """Attention for new queries against all keys so far (cached ones included).
 
     q: (b, heads, num_new, d) for the positions offset..offset+num_new-1.
