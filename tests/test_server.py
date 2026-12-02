@@ -7,7 +7,9 @@ manager so the frontend's lifespan (its reply listener) runs.
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 import torch
 import torch.nn.functional as F
 from fastapi.testclient import TestClient
@@ -33,6 +35,16 @@ class NextTokenModel(nn.Module):
     def new_cache(self, max_len):
         return None  # stand-in has no real cache: generate() runs the no-cache path
 
+    def decode_batch(self, tokens, caches):
+        return F.one_hot((tokens + 1) % VOCAB, VOCAB).float()  # (B, vocab), one row per request
+
+    def prefill_batch(self, token_lists, caches, need_logits=None):
+        # next-token logits from each piece's last token, one row per piece that needs them
+        rows = [t for i, t in enumerate(token_lists) if need_logits is None or need_logits[i]]
+        if not rows:
+            return torch.zeros(0, VOCAB)
+        return torch.stack([F.one_hot((t[-1:] + 1) % VOCAB, VOCAB).float()[0] for t in rows])
+
 
 class FakeTokenizer:
     """Characters to ids and back, ids kept below VOCAB. 'h'->8, 'i'->9, id 10 -> 'k'."""
@@ -47,12 +59,15 @@ class FakeTokenizer:
         return "".join(chr(97 + i) for i in ids)
 
 
-def serve(eos_token_ids=(), max_queue=256, buffer_tokens=64, stall_timeout_s=30.0) -> TestClient:
+def serve(eos_token_ids=(), max_queue=256, buffer_tokens=64, stall_timeout_s=30.0,
+          max_batch=16, kv_budget_bytes=10**9, overlap=True, max_seq_len=None) -> TestClient:
     """A running pipeline (threads) behind a TestClient. Use with `with serve(...) as client:`."""
     addrs = make_addresses()
     model, tok = NextTokenModel(), FakeTokenizer()
     threading.Thread(target=run_engine, daemon=True, args=(
-        model, "cpu", eos_token_ids, addrs, max_queue, buffer_tokens, stall_timeout_s)).start()
+        model, "cpu", eos_token_ids, addrs, max_queue, buffer_tokens, stall_timeout_s,
+        max_batch, kv_budget_bytes, 1), kwargs={"overlap": overlap, "max_seq_len": max_seq_len}).start()
+    # kv_bytes_per_token=1: the stand-in has no cache
     threading.Thread(target=run_tokenizer, args=(tok, addrs), daemon=True).start()
     threading.Thread(target=run_detokenizer, args=(tok, addrs), daemon=True).start()
     return TestClient(create_app(addrs))
@@ -99,6 +114,36 @@ def test_eos_stops_stream_when_not_ignored():
     with serve(eos_token_ids=(7,)) as c:
         resp = c.post("/generate", json={"input_ids": [1], "max_new_tokens": 20})
     assert [json.loads(line)["token"] for line in resp.text.splitlines()] == [2, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_eos_in_one_request_does_not_disturb_another_in_the_same_batch(overlap):
+    # Both requests may share a decode batch. "a" ends on EOS (7) early; with overlap, the engine
+    # may already have computed an extra token for it, and that token must be dropped. "b" must
+    # still get all of its tokens. (Batching depends on timing, so this is a check, not a proof.)
+    with serve(eos_token_ids=(7,), max_batch=2, overlap=overlap) as c:
+        with ThreadPoolExecutor(2) as pool:
+            fa = pool.submit(c.post, "/generate", json={"input_ids": [1], "max_new_tokens": 20})
+            fb = pool.submit(c.post, "/generate",
+                             json={"input_ids": [1], "max_new_tokens": 12, "ignore_eos": True})
+            ra, rb = fa.result(), fb.result()
+    tokens_a = [json.loads(line)["token"] for line in ra.text.splitlines()]
+    tokens_b = [json.loads(line)["token"] for line in rb.text.splitlines()]
+    assert tokens_a == [2, 3, 4, 5, 6, 7]
+    assert tokens_b == [(i + 1) % VOCAB for i in range(1, 13)]
+
+
+def test_output_is_clamped_to_the_context_limit():
+    # a 6-token context and a 4-token prompt leave room for 2 generated tokens, however many are asked for
+    with serve(max_seq_len=6) as c:
+        resp = c.post("/generate", json={"input_ids": [1, 2, 3, 4], "max_new_tokens": 50, "ignore_eos": True})
+    assert [json.loads(line)["token"] for line in resp.text.splitlines() if line] == [5, 6]
+
+
+def test_prompt_that_fills_the_context_is_rejected():
+    with serve(max_seq_len=4) as c:
+        resp = c.post("/generate", json={"input_ids": [1, 2, 3, 4], "max_new_tokens": 2})
+    assert resp.status_code == 400
 
 
 def test_stream_completes_with_a_one_token_buffer():

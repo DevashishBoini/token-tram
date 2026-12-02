@@ -1,25 +1,49 @@
-"""Engine process: owns the model. FIFO queue, one request at a time, no scheduler.
+"""Engine process: owns the model. Continuous batching with exclusive steps and overlapped execution.
 
 Sockets (ZMQ):
   requests  PULL, bind     <- tokenizer (Request)
   control   PULL, bind     <- frontend (Ack, Abort)
   events    PUSH, connect  -> detokenizer (Event)
 
-Credits: a request gets buffer_tokens credits. Each token it sends costs one credit,
-and each Ack from the frontend (the client read a token) returns one. With no credits
-the engine waits, so the frontend's unread tokens stay bounded. If no Ack arrives for
-stall_timeout_s, the request is cancelled.
+Each loop iteration launches exactly one step, of one kind:
+  prefill step  the planned prompt pieces (a whole prompt, or a chunk of one), packed into one
+                forward pass under prefill_token_budget. Requests whose prompt completes in the
+                step get their first token sampled here.
+  decode step   one new token for every decoding request with a free credit.
+A step is never both. Prefill goes first whenever it has work.
 
-control_conn (a multiprocessing connection) is for the benchmark: peak memory, and
-direct generation for correctness checks. It is served only while the engine is idle.
+Overlap: a step is launched on the GPU with its sampled tokens still on the device. The engine
+then reads the previous step's tokens while the GPU runs the new one. The next launch takes a
+carried request's input token straight from that output, so the CPU never waits for the GPU
+just to feed the next step. The window has a cost: a request that ends on EOS in that window
+may get one extra token computed, and its output is dropped on read. Length limits are known
+before launch, so they cost nothing. overlap=False reads each step before the next launch.
+
+Credits: a request gets buffer_tokens credits. Each token read costs one credit, and each Ack from
+the frontend (the client read a token) returns one. A token in flight holds one credit, so credits
+never go negative. A request with no free credit is left out of decode steps; the others keep
+going, so one slow reader does not hold up the batch. A request with no Ack for stall_timeout_s
+is cancelled.
+
+Output limits: a request's output is capped at max_seq_len minus its prompt length. A prompt
+that already fills the context is rejected.
+
+Tracing: every launched step is recorded (impl/stats.py): its kind, the requests and tokens it
+carried, how many prefill pieces were partial prompts, and the running and waiting counts.
+
+control_conn (a multiprocessing connection) is for the benchmark: peak memory, direct generation
+for correctness checks, and step statistics ("stats" returns them, "reset_stats" clears them).
+It is served only when nothing is running.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 import threading
 import time
-from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 from multiprocessing.connection import Connection
 
 import torch
@@ -28,27 +52,23 @@ from torch import nn
 
 from impl.generate import generate
 from impl.pipeline.messages import Abort, Ack, Event, Request
+from impl.sampling import sample_token_tensor
+from impl.scheduler import Job, Scheduler
+from impl.stats import EngineStats, StepKind
+
+logger = logging.getLogger("token_tram.engine")
 
 
-class _Stop(Exception):
-    """Raised inside generation to end it early (cancelled or stalled)."""
+@dataclass
+class _Launched:
+    """One step on the GPU whose tokens have not been read yet."""
+
+    kind: StepKind
+    jobs: list[Job]  # one row per request whose token this step produces, in row order
+    tokens: torch.Tensor  # (len(jobs),) sampled token ids, still on the device
 
 
-class _Job:
-    def __init__(self, request: Request, enqueued_at: float, credits: int):
-        self.request = request
-        self.enqueued_at = enqueued_at
-        self.credits = credits
-        self.cancel_event = threading.Event()  # generate() checks it before each step
-        self.error = ""
-        self.count = 0
-        self.last: int | None = None
-
-    @property
-    def cancelled(self) -> bool:
-        return self.cancel_event.is_set()
-
-
+@torch.inference_mode()  # no autograd graph for any step: it would keep every step's activations alive
 def run_engine(
     model: nn.Module,
     device: str,
@@ -57,6 +77,12 @@ def run_engine(
     max_queue: int,
     buffer_tokens: int,
     stall_timeout_s: float,
+    max_batch: int,
+    kv_budget_bytes: int,
+    kv_bytes_per_token: int,
+    prefill_token_budget: int = 1024,
+    overlap: bool = True,
+    max_seq_len: int | None = None,
     control_conn: Connection | None = None,
 ) -> None:
     ctx = zmq.Context()
@@ -71,21 +97,48 @@ def run_engine(
     poller.register(control, zmq.POLLIN)
 
     eos = tuple(eos_token_ids)
-    waiting: deque[_Job] = deque()  # FIFO: arrival order
-    jobs: dict[str, _Job] = {}  # live requests by uid
+    kv_budget_tokens = kv_budget_bytes // kv_bytes_per_token  # the scheduler counts token positions
+    sched = Scheduler(max_batch, kv_budget_tokens, max_queue)
+    jobs: dict[str, Job] = {}  # live requests (waiting or running) by uid
     aborted: set[str] = set()  # aborts that arrived before their request did
+    stats = EngineStats()
 
     def handle(msg) -> None:
         if isinstance(msg, Request):
             if msg.uid in aborted:
                 aborted.discard(msg.uid)
                 return
-            if len(waiting) >= max_queue:
+            if max_seq_len is not None:
+                room = max_seq_len - len(msg.input_ids)
+                if room <= 0:
+                    logger.warning("request %s rejected: prompt of %d tokens fills the %d-token context",
+                                   msg.uid, len(msg.input_ids), max_seq_len)
+                    events.send_pyobj(Event(
+                        "finish", msg.uid, reason="error", prompt_tokens=len(msg.input_ids),
+                        error=f"prompt of {len(msg.input_ids)} tokens fills the model's {max_seq_len}-token context"))
+                    return
+                if msg.max_new_tokens > room:  # clamp the output to the room left
+                    msg = dataclasses.replace(msg, max_new_tokens=room)
+            job = Job(
+                request=msg,
+                enqueued_at=time.perf_counter(),
+                credits=buffer_tokens,
+                cancel_event=threading.Event(),
+                generator=torch.Generator(device=device).manual_seed(msg.sampling["seed"]),
+            )
+            status = sched.submit(job)
+            if status == "queued":
+                jobs[msg.uid] = job
+            elif status == "full":
+                logger.warning("request %s rejected: queue is full (max_queue=%d)", msg.uid, max_queue)
                 events.send_pyobj(Event("rejected", msg.uid))
-                return
-            job = _Job(msg, time.perf_counter(), buffer_tokens)
-            waiting.append(job)
-            jobs[msg.uid] = job
+            else:  # too_large: even an empty batch could not hold it
+                logger.warning("request %s rejected: needs %d KV token positions, budget is %d",
+                               msg.uid, sched.tokens_needed(job), kv_budget_tokens)
+                events.send_pyobj(Event(
+                    "finish", msg.uid, reason="error", prompt_tokens=len(msg.input_ids),
+                    error=f"request needs {sched.tokens_needed(job)} KV token positions; "
+                          f"budget is {kv_budget_tokens}"))
         elif isinstance(msg, Ack):
             job = jobs.get(msg.uid)
             if job is not None:
@@ -95,9 +148,9 @@ def run_engine(
             if job is None:
                 aborted.add(msg.uid)
             else:
-                job.cancel_event.set()
-                if job in waiting:
-                    waiting.remove(job)
+                job.cancel_event.set()  # a running job stops at the next step
+                if job in sched.waiting:
+                    sched.remove_waiting(job)
                     jobs.pop(msg.uid, None)
 
     def drain(timeout_ms: int) -> None:
@@ -111,57 +164,149 @@ def run_engine(
                     except zmq.Again:
                         break
 
-    def run_job(job: _Job) -> None:
+    def finish(job: Job, reason: str) -> None:
         req = job.request
-        started = time.perf_counter()
-        events.send_pyobj(Event("started", req.uid, text_mode=req.text_mode,
-                                queue_wait_ms=(started - job.enqueued_at) * 1000))
-
-        def on_token(token: int) -> None:
-            drain(0)
-            waited = 0.0
-            while job.credits <= 0 and not job.cancelled:
-                drain(100)
-                waited += 0.1
-                if waited >= stall_timeout_s:
-                    job.error = f"client read nothing for {stall_timeout_s:g} s"
-                    job.cancel_event.set()
-            if job.cancelled:
-                raise _Stop()
-            job.credits -= 1
-            job.count += 1
-            job.last = token
-            events.send_pyobj(Event("token", req.uid, token=token))
-
-        try:
-            generate(
-                model,
-                torch.tensor([req.input_ids], device=device),
-                req.max_new_tokens,
-                temperature=req.sampling["temperature"],
-                top_k=req.sampling["top_k"],
-                top_p=req.sampling["top_p"],
-                seed=req.sampling["seed"],
-                eos_token_ids=() if req.ignore_eos else eos,
-                on_token=on_token,
-                cancel=job.cancel_event,
-            )
-        except _Stop:
-            pass
-        except Exception as exc:
-            job.error = str(exc)
-
-        if job.error:
-            reason = "error"
-        elif job.cancelled:
-            reason = "cancelled"
-        elif not req.ignore_eos and job.last is not None and job.last in eos:
-            reason = "stop"
-        else:
-            reason = "length"
+        if reason == "error":
+            logger.error("request %s ended with an error after %d tokens: %s",
+                         req.uid, job.count, job.error or "no message")
+        elif reason == "cancelled":
+            logger.info("request %s cancelled after %d tokens", req.uid, job.count)
         events.send_pyobj(Event("finish", req.uid, reason=reason, error=job.error,
-                                prompt_tokens=len(req.input_ids), completion_tokens=job.count))
+                                prompt_tokens=job.prompt_len, completion_tokens=job.count))
         jobs.pop(req.uid, None)
+
+    def sample(logits: torch.Tensor, job: Job) -> torch.Tensor:
+        s = job.request.sampling
+        return sample_token_tensor(logits, temperature=s["temperature"], top_k=s["top_k"],
+                                   top_p=s["top_p"], generator=job.generator)
+
+    def emit(job: Job, token: int) -> str | None:
+        """Send one generated token. Returns the finish reason if this token ends the request."""
+        req = job.request
+        job.credits -= 1
+        job.count += 1
+        job.last = token
+        events.send_pyobj(Event("token", req.uid, token=token))
+        if not req.ignore_eos and token in eos:
+            return "stop"
+        if job.count >= req.max_new_tokens:
+            return "length"
+        return None
+
+    def end(job: Job, reason: str) -> None:
+        sched.release(job)
+        finish(job, reason)
+
+    def reap() -> None:
+        """Cancelled requests leave; decoding requests with no credits for too long are stalled out."""
+        now = time.monotonic()
+        for job in list(sched.running):
+            if job.cancelled:
+                end(job, "cancelled")
+            elif job.decoding and job.credits <= 0:
+                if job.blocked_since is None:
+                    job.blocked_since = now
+                elif now - job.blocked_since >= stall_timeout_s:
+                    job.error = f"client read nothing for {stall_timeout_s:g} s"
+                    end(job, "error")
+            else:
+                job.blocked_since = None
+
+    def launch_prefill(plan: list[tuple[Job, int]]) -> _Launched | None:
+        """Launch the planned prompt pieces in one packed pass. Returns the step if any request
+        produces a token in it (its prompt completes); the step's other pieces need no read."""
+        prepared: list[tuple[Job, int]] = []
+        for job, n in plan:
+            req = job.request
+            if job.prefilled == 0:
+                events.send_pyobj(Event("started", req.uid, text_mode=req.text_mode,
+                                        queue_wait_ms=(time.perf_counter() - job.enqueued_at) * 1000))
+            try:
+                if job.cache is None:  # reserve the whole sequence once, at the first chunk
+                    job.cache = model.new_cache(job.prompt_len + req.max_new_tokens)
+            except Exception as exc:
+                logger.exception("could not allocate the cache for request %s", req.uid)
+                job.error = str(exc)
+                end(job, "error")
+                continue
+            prepared.append((job, n))
+        if not prepared:
+            return None
+
+        pieces = [torch.tensor(job.request.input_ids[job.prefilled:job.prefilled + n], device=device)
+                  for job, n in prepared]
+        completing = [job.prefilled + n == job.prompt_len for job, n in prepared]
+        try:
+            logits = model.prefill_batch(pieces, [job.cache for job, _ in prepared], completing)
+            done = [job for (job, _), finishes in zip(prepared, completing) if finishes]
+            sampled = (torch.stack([sample(logits[row], job) for row, job in enumerate(done)])
+                       if done else None)
+        except Exception as exc:  # the batch failed: end these requests, keep the engine running
+            logger.exception("prefill step failed for %d request(s)", len(prepared))
+            for job, _ in prepared:
+                job.error = str(exc)
+                end(job, "error")
+            return None
+        stats.record(StepKind.PREFILL, requests=len(prepared), tokens=sum(n for _, n in prepared),
+                     chunked=sum(not finishes for finishes in completing),
+                     running=len(sched.running), waiting=len(sched.waiting))
+        for job, n in prepared:
+            job.prefilled += n
+        if not done:
+            return None  # only intermediate chunks: nothing to read
+        for job in done:
+            job.inflight += 1
+        return _Launched(kind=StepKind.PREFILL, jobs=done, tokens=sampled)
+
+    def launch_decode(prev: _Launched | None) -> _Launched | None:
+        """Launch one decode step and return it without reading its tokens.
+
+        A request already in prev (its token not read yet) takes that token from the device.
+        Others take their last token read. Returns None if nothing can run.
+        """
+        ready: list[Job] = []
+        for job in sched.running:  # admission order
+            if not job.decoding or job.cancelled:
+                continue
+            if job.credits - job.inflight <= 0:  # every credit is already spent or in flight
+                continue
+            if job.count + job.inflight >= job.request.max_new_tokens:  # the length limit is known now
+                continue
+            ready.append(job)
+        if not ready:
+            return None
+
+        prev_rows = {id(job): row for row, job in enumerate(prev.jobs)} if prev else {}
+        carried = [i for i, job in enumerate(ready) if id(job) in prev_rows]
+        host = [0 if id(job) in prev_rows else job.last for job in ready]
+        tokens = torch.tensor(host, device=device)
+        if carried:  # the in-flight tokens go straight from the previous step's output
+            src = torch.tensor([prev_rows[id(ready[i])] for i in carried], device=device)
+            tokens[torch.tensor(carried, device=device)] = prev.tokens[src]
+        try:
+            logits = model.decode_batch(tokens, [job.cache for job in ready])  # (B, vocab)
+            sampled = torch.stack([sample(logits[row], job) for row, job in enumerate(ready)])
+        except Exception as exc:  # the batch failed: end these requests, keep the engine running
+            logger.exception("decode step failed for %d request(s)", len(ready))
+            for job in ready:
+                job.error = str(exc)
+                end(job, "error")
+            return None
+        stats.record(StepKind.DECODE, requests=len(ready), tokens=len(ready), chunked=0,
+                     running=len(sched.running), waiting=len(sched.waiting))
+        for job in ready:  # a request can have one step in flight already: this makes it two
+            job.inflight += 1
+        return _Launched(kind=StepKind.DECODE, jobs=ready, tokens=sampled)
+
+    def read(launched: _Launched) -> None:
+        """Read a launched step's tokens to the host (waits for that step) and apply them."""
+        for job, token in zip(launched.jobs, launched.tokens.tolist()):
+            job.inflight -= 1
+            if job not in sched.running:  # ended since launch: this token is dropped
+                continue
+            reason = emit(job, token)
+            if reason:
+                end(job, reason)
 
     def handle_control() -> None:
         cmd = control_conn.recv()
@@ -179,19 +324,36 @@ def run_engine(
             reply = None
         elif name == "direct":  # cmd = ("direct", token_ids, n): greedy, no server involved
             reply = generate(model, torch.tensor([cmd[1]], device=device), cmd[2], eos_token_ids=())
+        elif name == "stats":
+            reply = stats.snapshot()
+        elif name == "reset_stats":
+            stats.reset()
+            reply = None
         else:
             reply = ValueError(f"unknown control command {name!r}")
         control_conn.send(reply)
 
+    in_flight: _Launched | None = None  # the last launched step, not yet read
     try:
         while True:
             drain(0)
-            if control_conn is not None and control_conn.poll():
+            if control_conn is not None and in_flight is None and not sched.running and control_conn.poll():
                 handle_control()
-            elif waiting:
-                run_job(waiting.popleft())
-            else:
-                drain(50)
+                continue
+            reap()
+            plan = sched.next_prefill(prefill_token_budget)  # also admits waiting requests
+            launched = launch_prefill(plan) if plan else launch_decode(in_flight)
+            if in_flight is not None:
+                read(in_flight)  # the GPU is busy with `launched`: this read overlaps with it
+            in_flight = launched
+            if not overlap and in_flight is not None:
+                read(in_flight)  # overlap off: read at once (the baseline)
+                in_flight = None
+            if launched is None and in_flight is None:
+                drain(50)  # nothing can run: wait for an ack, a request or an abort
+    except BaseException:
+        logger.exception("engine loop stopped")  # the reason for a dead engine
+        raise
     finally:
         for sock in (requests, control, events):
             sock.close(linger=0)

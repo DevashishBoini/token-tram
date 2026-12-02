@@ -20,13 +20,25 @@ def sample_token(
     top_p: float = 1.0,
     generator: torch.Generator | None = None,
 ) -> int:
-    """logits: (vocab,). Returns one token id.
+    """logits: (vocab,). Returns one token id. Reads the token to the host (a GPU sync)."""
+    return int(sample_token_tensor(logits, temperature=temperature, top_k=top_k,
+                                   top_p=top_p, generator=generator))
 
-    top_k=0 disables top-k. top_p=1.0 disables top-p. With ties at the k-th logit,
-    every tied token is kept, so more than k tokens can remain.
+
+def sample_token_tensor(
+    logits: torch.Tensor,
+    *,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Same as sample_token, but the token stays a 0-dim tensor on the logits' device.
+
+    No host sync happens here, so the engine can launch the next step before reading it.
     """
     if temperature == 0.0:
-        return int(logits.argmax())
+        return logits.argmax()
 
     logits = logits.float() / temperature
 
@@ -44,4 +56,4 @@ def sample_token(
         logits = torch.full_like(logits, float("-inf")).scatter(0, sorted_idx, sorted_logits)
 
     probs = torch.softmax(logits, dim=-1)
-    return int(torch.multinomial(probs, 1, generator=generator))
+    return torch.multinomial(probs, 1, generator=generator)[0]

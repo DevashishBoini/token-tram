@@ -20,6 +20,7 @@ def make_requests(
     count: int,
     seed: int,
     pool: list[int] | None = None,
+    output_range: tuple[int, int] | None = None,
 ) -> list[Request]:
     """`count` requests with random prompts of `prompt_len` tokens.
 
@@ -27,6 +28,10 @@ def make_requests(
     measure the same work. By default ids are drawn below the top 1024 of the
     vocabulary, which holds the special tokens (EOS and similar). If `pool` is
     given, ids are drawn from it instead (stage 3 uses ascii_token_pool).
+
+    output_range=(lo, hi) gives each request its own output length, drawn uniformly
+    from [lo, hi] (stage 5 uses 16 to 512). It uses a separate random stream, so the
+    prompts are the same with or without it.
     """
     rng = random.Random(seed)
     if pool is None:
@@ -34,10 +39,13 @@ def make_requests(
         draw = lambda: rng.randrange(high)  # noqa: E731
     else:
         draw = lambda: rng.choice(pool)  # noqa: E731
-    return [
-        Request([draw() for _ in range(prompt_len)], output_len)
-        for _ in range(count)
-    ]
+    length_rng = random.Random(seed + 1)
+    requests = []
+    for _ in range(count):
+        prompt = [draw() for _ in range(prompt_len)]
+        new_tokens = length_rng.randint(*output_range) if output_range else output_len
+        requests.append(Request(prompt, new_tokens))
+    return requests
 
 
 def ascii_token_pool(tokenizer, vocab_size: int) -> list[int]:
