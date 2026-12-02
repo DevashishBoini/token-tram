@@ -71,4 +71,15 @@ def test_snapshot_is_plain_data(stats):
     snap = stats.snapshot()
     assert snap["summary"]["decode_steps"] == 1
     assert snap["steps"] == [{"kind": "decode", "t": 0.0, "requests": 1, "tokens": 1,
-                              "chunked": 0, "running": 1, "waiting": 0}]
+                              "chunked": 0, "running": 1, "waiting": 0,
+                              "reserved": 0, "used": 0, "pages_used": 0, "allocated": 0}]
+
+
+def test_utilization_is_stored_over_allocated_averaged_over_steps(stats):
+    # step 1 holds 100 positions with 50 stored, step 2 holds 40 with 40 stored, step 3 holds nothing
+    stats.record(StepKind.DECODE, requests=1, tokens=1, chunked=0, running=1, waiting=0,
+                 reserved=100, used=50, allocated=100)
+    stats.record(StepKind.DECODE, requests=1, tokens=1, chunked=0, running=1, waiting=0,
+                 reserved=40, used=40, allocated=40)
+    stats.record(StepKind.DECODE, requests=0, tokens=0, chunked=0, running=0, waiting=0)
+    assert stats.summary()["utilization"] == pytest.approx((0.5 + 1.0) / 2)
