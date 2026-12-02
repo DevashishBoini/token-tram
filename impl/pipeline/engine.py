@@ -460,7 +460,10 @@ def run_engine(
         while True:
             drain(0)
             if control_conn is not None and in_flight is None and not sched.running and control_conn.poll():
-                handle_control()
+                try:
+                    handle_control()
+                except EOFError:  # the other end closed (the benchmark is gone): serve requests without it
+                    control_conn = None
                 continue
             reap()
             plan = sched.next_prefill(prefill_token_budget)  # also admits waiting requests
