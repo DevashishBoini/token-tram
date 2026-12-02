@@ -149,6 +149,11 @@ def main() -> None:
                         help="KV cache memory the engine may reserve across running requests")
     parser.add_argument("--prefill-token-budget", type=int, default=1024,
                         help="prompt tokens one prefill step may process; longer prompts are chunked")
+    parser.add_argument("--reserve-admission", action="store_true",
+                        help="paged layout with worst-case reservations at admission (no preemption)")
+    parser.add_argument("--contiguous-kv", action="store_true",
+                        help="baseline: one contiguous buffer per request instead of pages")
+    parser.add_argument("--page-size", type=int, default=16, help="token positions per KV page")
     parser.add_argument("--no-overlap", action="store_true",
                         help="read each decode step's tokens before launching the next (the baseline)")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 16, 64])
@@ -188,7 +193,9 @@ def main() -> None:
     pipeline = Pipeline(args.model, args.device, cfg.eos_token_ids, args.max_queue,
                         args.buffer_tokens, stall_timeout_s=30.0, max_batch=args.max_batch,
                         kv_budget_bytes=int(args.kv_budget_gib * 2**30),
-                        prefill_token_budget=args.prefill_token_budget, overlap=not args.no_overlap)
+                        prefill_token_budget=args.prefill_token_budget, overlap=not args.no_overlap,
+                        paged_kv=not args.contiguous_kv, page_size=args.page_size,
+                        optimistic_admission=not args.reserve_admission)
     load_s = pipeline.start()
     server, thread = start_server(create_app(pipeline.addrs), args.port)
     base_url = f"http://127.0.0.1:{args.port}"
@@ -270,6 +277,8 @@ def main() -> None:
         "kv_budget_gib": args.kv_budget_gib,
         "prefill_token_budget": args.prefill_token_budget,
         "overlap_schedule": not args.no_overlap,
+        "kv_layout": "contiguous" if args.contiguous_kv else f"paged (page size {args.page_size})",
+        "admission": "reserve" if (args.contiguous_kv or args.reserve_admission) else "optimistic",
         "dtype": "bfloat16 (impl.loader default)",
         "transport": "HTTP/1.1 on 127.0.0.1 (uvicorn + FastAPI); "
                      + ("NDJSON token stream" if args.api == "token" else "SSE, OpenAI completions shape"),

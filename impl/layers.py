@@ -269,6 +269,46 @@ class Attention(nn.Module):
         return self.o_proj(out)
 
 
+    def forward_paged_decode(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        pool,
+        layer_idx: int,
+        table: torch.Tensor,
+        lengths: torch.Tensor,
+        write: torch.Tensor,
+    ) -> torch.Tensor:
+        """Decode step for a batch whose caches live in a page pool, one new token per row.
+
+        table: (B, cap) slot ids per row (padded), lengths: (B,) positions already stored,
+        write: (B,) the slot each row's new token goes to. One scatter writes the batch, one gather
+        reads it, and one attention call covers every row. The padding is masked out.
+        """
+        b = x.shape[0]
+        q = self.q_proj(x).view(b, 1, self.num_heads, self.head_dim)
+        k = self.k_proj(x).view(b, 1, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(x).view(b, 1, self.num_kv_heads, self.head_dim)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))  # (B, heads, 1, head_dim)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        pool.k[layer_idx][write] = k[:, :, 0, :]  # (B, kv_heads, head_dim)
+        pool.v[layer_idx][write] = v[:, :, 0, :]
+        keys = pool.k[layer_idx][table].permute(0, 2, 1, 3)  # (B, kv_heads, cap, head_dim)
+        values = pool.v[layer_idx][table].permute(0, 2, 1, 3)
+        cap = table.shape[1]
+        allowed = torch.arange(cap, device=x.device)[None, :] <= lengths[:, None]  # (B, cap); the new token included
+        out = F.scaled_dot_product_attention(q, keys, values, attn_mask=allowed[:, None, None, :],
+                                             enable_gqa=True)
+        out = out.transpose(1, 2).reshape(b, 1, self.num_heads * self.head_dim)
+        return self.o_proj(out)
+
+
 class GatedMLP(nn.Module):
     """SwiGLU-style MLP: down(act(gate(x)) * up(x))."""
 
