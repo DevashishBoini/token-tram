@@ -47,7 +47,8 @@ carried, how many prefill pieces were partial prompts, the running and waiting c
 memory figures. Preemptions are counted.
 
 control_conn (a multiprocessing connection) is for the benchmark: peak memory, direct generation
-for correctness checks, and step statistics ("stats" returns them, "reset_stats" clears them).
+for correctness checks, step statistics ("stats" returns them, "reset_stats" clears them), and
+"clear_prefix", which empties the prefix cache.
 It is served only when nothing is running.
 """
 
@@ -443,6 +444,10 @@ def run_engine(
             reply = generate(model, torch.tensor([cmd[1]], device=device), cmd[2], eos_token_ids=())
         elif name == "stats":
             reply = stats.snapshot()
+        elif name == "clear_prefix":  # benchmark: start a configuration with an empty prefix cache
+            if prefix is not None:
+                pool.free(prefix.evict(prefix.cached_pages()))
+            reply = None
         elif name == "reset_stats":
             stats.reset()
             reply = None

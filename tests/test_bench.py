@@ -45,3 +45,20 @@ def test_workload_is_seeded_and_sized():
     assert a == make_requests(**kwargs)
     assert all(len(r.prompt_ids) == 8 and r.max_new_tokens == 4 for r in a)
     assert all(0 <= i < 5000 - 1024 for r in a for i in r.prompt_ids)
+
+
+def test_shared_prefix_is_the_same_in_every_prompt_and_the_rest_differs():
+    reqs = make_requests(vocab_size=5000, prompt_len=40, output_len=4, count=6, seed=3, shared_prefix_len=24)
+    assert all(len(r.prompt_ids) == 40 for r in reqs)
+    assert all(r.prompt_ids[:24] == reqs[0].prompt_ids[:24] for r in reqs)
+    assert len({tuple(r.prompt_ids[24:]) for r in reqs}) == len(reqs)
+
+
+def test_no_shared_prefix_leaves_the_prompts_unchanged():
+    kwargs = dict(vocab_size=5000, prompt_len=40, output_len=4, count=6, seed=3)
+    assert make_requests(**kwargs) == make_requests(**kwargs, shared_prefix_len=0)
+
+
+def test_shared_prefix_must_leave_room_for_a_suffix():
+    with pytest.raises(ValueError):
+        make_requests(vocab_size=5000, prompt_len=40, output_len=4, count=2, seed=3, shared_prefix_len=40)

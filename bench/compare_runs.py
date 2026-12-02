@@ -51,22 +51,27 @@ def rows_of(label: str, configs: list[dict]) -> list[dict]:
             "avg_decode_batch": engine.get("avg_decode_batch"),
             "chunked_pieces": engine.get("chunked_pieces"),
             "utilization": engine.get("utilization"),
+            "preemptions": engine.get("preemptions"),
+            "prefix_hit_rate": engine.get("prefix_hit_rate"),
         })
     return rows
 
 
 def table(rows: list[dict]) -> str:
     header = (f"{'run':<12} {'prompt':>6} {'conc':>4} | {'E2E p50':>9} {'TTFT p50':>9} "
-              f"{'tok/s':>8} | {'decode batch':>12} {'chunks':>6} {'KV used/alloc':>13}")
+              f"{'tok/s':>8} | {'decode batch':>12} {'chunks':>6} {'KV used/alloc':>13} "
+              f"{'preempt':>7} {'prefix hit':>10}")
     lines = [header, "-" * len(header)]
     for r in rows:
         batch = "n/a" if r["avg_decode_batch"] is None else f"{r['avg_decode_batch']:.2f}"
         chunks = "n/a" if r["chunked_pieces"] is None else str(r["chunked_pieces"])
         util = "n/a" if r["utilization"] is None else f"{r['utilization']:.2f}"
+        preempt = "n/a" if r["preemptions"] is None else str(r["preemptions"])
+        hit = "n/a" if r["prefix_hit_rate"] is None else f"{r['prefix_hit_rate']:.0%}"
         lines.append(
             f"{r['run']:<12} {r['prompt_len']:>6} {r['concurrency']:>4} | "
             f"{r['e2e_p50_s']:>8.2f}s {r['ttft_p50_s']:>8.3f}s {r['output_tok_per_s']:>8.1f} | "
-            f"{batch:>12} {chunks:>6} {util:>13}"
+            f"{batch:>12} {chunks:>6} {util:>13} {preempt:>7} {hit:>10}"
         )
     return "\n".join(lines)
 
