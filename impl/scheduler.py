@@ -65,10 +65,11 @@ class Job:
 
 
 class Scheduler:
-    def __init__(self, max_batch: int, kv_budget_tokens: int, max_queue: int):
+    def __init__(self, max_batch: int, kv_budget_tokens: int, max_queue: int, page_size: int = 1):
         self.max_batch = max_batch
         self.kv_budget_tokens = kv_budget_tokens
         self.max_queue = max_queue
+        self.page_size = page_size  # reservations are whole pages
         self.waiting: deque[Job] = deque()  # FIFO: arrival order
         self.running: list[Job] = []  # admitted (prefilling or decoding), in admission order
         self.reserved_tokens = 0
@@ -77,7 +78,8 @@ class Scheduler:
     def tokens_needed(self, job: Job) -> int:
         """Token positions the request can use at most: its prompt plus every token it may generate."""
         req = job.request
-        return len(req.input_ids) + req.max_new_tokens
+        tokens = len(req.input_ids) + req.max_new_tokens
+        return -(-tokens // self.page_size) * self.page_size  # round up to whole pages
 
     def submit(self, job: Job) -> str:
         """Queue a request. Returns "queued", "full" (queue at max_queue) or "too_large" (never fits)."""
@@ -133,7 +135,9 @@ class Scheduler:
         self.running.remove(job)
         self.reserved_tokens -= job.reserved
         job.reserved = 0
-        job.cache = None  # drop the request's KV buffers
+        if job.cache is not None and hasattr(job.cache, "free"):
+            job.cache.free()  # paged: return the pages to the pool
+        job.cache = None
 
     def remove_waiting(self, job: Job) -> None:
         self.waiting.remove(job)

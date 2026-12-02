@@ -7,6 +7,9 @@ import torch
 from impl.config import ModelConfig
 from impl.models.qwen3 import Qwen3ForCausalLM
 from impl.paged_kv import PagePool, PoolExhausted
+from impl.pipeline.messages import Request
+from impl.scheduler import Job, Scheduler
+import threading
 
 CFG = ModelConfig(
     architecture="Qwen3ForCausalLM",
@@ -91,3 +94,9 @@ def test_pool_exhaustion_is_reported():
         with torch.no_grad():
             make_model()(torch.randint(0, CFG.vocab_size, (1, 5)), cache=cache)  # needs 2 pages, 1 exists
 
+
+def test_reservations_round_up_to_whole_pages():
+    s = Scheduler(max_batch=8, kv_budget_tokens=64, max_queue=10, page_size=16)
+    req = Request(uid="a", input_ids=[1] * 20, max_new_tokens=10, sampling={}, ignore_eos=True, text_mode=False)
+    job = Job(request=req, enqueued_at=0.0, credits=4, cancel_event=threading.Event())
+    assert s.tokens_needed(job) == 32  # 30 positions -> two pages of 16
