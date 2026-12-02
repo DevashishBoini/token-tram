@@ -126,7 +126,7 @@ Admission is FIFO and counts capacity in token positions: a request reserves pro
 
 ### Design choices
 
-- **Capacity is a reservation.** A request reserves its whole sequence (prompt plus maximum output) when it is admitted. Its buffers are allocated as contiguous memory when its first prefill chunk runs, and released on finish. Paged KV (stage 6) and prefix reuse (stage 7) come later.
+- **Capacity is a reservation.** A request reserves its whole sequence (prompt plus maximum output) when it is admitted, rounded up to whole pages in the default paged layout. Pages are taken as the sequence grows and returned when the request ends (see the stage 6 section). `--contiguous-kv` keeps one buffer per request instead. Prefix reuse (stage 7) comes later.
 - **Decode order is admission order.** Requests keep the order in which they were admitted, and each decode step lists them in that order.
 - **Intermediate chunks compute no logits.** The LM head runs only for requests whose prompt completes in the step.
 
@@ -143,7 +143,7 @@ The engine keeps the records in memory. The benchmark reads them through the eng
 
 Each configuration in the result file has:
 
-- `summary.engine`: prefill and decode step counts, prefill and decode token totals, prefill pieces and chunked pieces (with `chunked_share`), average prefill requests per step, average and maximum decode batch, and the maximum number of running requests;
+- `summary.engine`: prefill and decode step counts, prefill and decode token totals, prefill pieces and chunked pieces (with `chunked_share`), average prefill requests per step, average and maximum decode batch, the maximum number of running requests, the peak pages in use, and `utilization` (positions stored over positions allocated, averaged over the steps that hold memory);
 - `engine_steps`: every recorded step, in launch order.
 
 The benchmark log prints the average decode batch, the maximum, the prefill step count and the chunk count for each row.
@@ -227,6 +227,86 @@ What to compare:
 
 Before reading any number, check that `served_matches_direct` is `true` in each result file.
 
+## Paged KV cache (stage 6)
+
+A contiguous cache reserves one buffer per request, sized for its whole sequence. Short answers leave most of that buffer unused, and the reserved space can't be given to anyone else. The paged cache splits memory into pages of `--page-size` token positions, takes them from one pool as the sequence grows, and returns them when the request ends. This follows Chapter 7 of the course (blocks, block table, logical-to-physical mapping).
+
+**How it works here** (`impl/paged_kv.py`):
+
+- **Pool:** one `PagePool` per model. It holds `num_pages` pages for every layer, sized from `--kv-budget-gib`, and is allocated once at start-up.
+- **Block table:** each request's `PagedCache` keeps the list of its pages. Position `p` lives in page `pages[p // page_size]` at offset `p % page_size`.
+- **Growth:** pages are taken when a step writes positions past the last page. Nothing is reserved in physical memory up front.
+- **Release:** a request that ends returns its pages to the pool.
+- **Reads:** attention needs one contiguous view, so each step gathers the request's keys and values from its pages. PagedAttention reads pages inside the kernel; this copies the history every step instead. That copy is the cost of paging here, and the benchmark measures it.
+
+**Admission** has two modes:
+
+- **Optimistic (the default with the paged layout):** a request is admitted when the pages for its prompt are free, with one page of headroom per running request. It takes pages as it grows. When the pool runs out, the most recently admitted request that holds pages is **preempted**: its pages are freed, and it goes back to the front of the queue. When it is admitted again it recomputes its sequence (prompt plus the output it already produced) and continues. The tokens it had produced are kept, so the output is the same as if it had never been interrupted (`test_recomputing_after_preemption_gives_the_same_logits`). A preempted request costs recomputation time, so the benefit depends on how many preemptions happen. The step statistics count them (`summary.engine.preemptions`).
+- **Reserve (`--reserve-admission`):** a request reserves its whole worst case (prompt plus maximum output, rounded to pages) when admitted, as in stage 5. Nothing is preempted, but a request that stops early still holds the rest of its reservation.
+
+Admission is FIFO in both modes. A request that does not fit waits; the ones behind it do not overtake it.
+
+**Decode** on pages: each step builds one slot table for the whole batch on the device (each request's slot ids, padded), and every layer then does one scatter for the new tokens and one gather for the keys and values. One attention call covers the batch, with the padding masked out. Prefill still reads each request's pages separately, since prompts are packed rather than batched. The slot ids of a request are extended once per page, not rebuilt per layer.
+
+**Contiguous baseline:** `--contiguous-kv` keeps one buffer per request, as in stage 5. The result file records the layout (`kv_layout`).
+
+Tests: `tests/test_paged_kv.py` checks that paged decoding, chunked prefill and batched decoding give the same logits as the contiguous cache across page boundaries, and checks page accounting, release, pool exhaustion and page-rounded reservations.
+
+### Commands for stage 6
+
+Same 4 GB settings as stage 5: one prompt length, 16 requests per configuration, a 1.0 GiB KV budget.
+
+Correctness gate:
+
+```bash
+mkdir -p results
+poetry run pytest tests/ -v
+```
+
+Paged run (the default layout):
+
+```bash
+poetry run python -m bench.run_http --api completions --stage 06-paged \
+    --prompt-lens 128 --output-min 16 --output-max 512 \
+    --concurrency 1 16 --requests 16 --warmup 1 \
+    --max-batch 16 --kv-budget-gib 1.0 --page-size 16 2>&1 | tee results/run-06-paged.log
+```
+
+Contiguous baseline, the same workload:
+
+```bash
+poetry run python -m bench.run_http --api completions --stage 06-contig --contiguous-kv \
+    --prompt-lens 128 --output-min 16 --output-max 512 \
+    --concurrency 1 16 --requests 16 --warmup 1 \
+    --max-batch 16 --kv-budget-gib 1.0 2>&1 | tee results/run-06-contig.log
+```
+
+Admission comparison: the same paged layout with the worst-case reservation, so only admission differs:
+
+```bash
+poetry run python -m bench.run_http --api completions --stage 06-reserve --reserve-admission \
+    --prompt-lens 128 --output-min 16 --output-max 512 \
+    --concurrency 1 16 --requests 16 --warmup 1 \
+    --max-batch 16 --kv-budget-gib 1.0 --page-size 16 2>&1 | tee results/run-06-reserve.log
+```
+
+Comparison, one chart and a table with the KV utilization column. Replace `<commit>` with the hash in each run's `wrote ...` line:
+
+```bash
+poetry run python -m bench.compare_runs --out results/stage-06-compare \
+    paged=results/stage-06-paged-completions-<commit>/result.json \
+    contig=results/stage-06-contig-completions-<commit>/result.json
+```
+
+What to compare:
+
+- **Memory:** `KV used/alloc` in the table, which is the utilization above. The paged run should be close to 1, since only the last page of each request is partly empty. The contiguous ratio is the share of its reservation that requests actually fill, which is the waste the reservation causes.
+- **Speed:** E2E p50, tok/s and ITL at concurrency 16. The gather copy shows up here as ITL that grows with output length. If the gap is large, that is the cost of reading pages without a kernel.
+- **Concurrency:** the paged run with optimistic admission should admit more requests at the same budget, and the decode batch should be larger. Compare it with `--reserve-admission` (same layout, worst-case admission): that isolates admission from layout.
+- **Preemptions:** `summary.engine.preemptions` in the result file. Each one is recomputation, so count them with the throughput.
+
+The benefit appears when outputs are shorter than the maximum: optimistic admission admits more requests than their worst case would allow, and the pages they do not use go to other requests. When outputs are long, preemptions cost recomputation, and the throughput can fall. The comparison below shows which case the workload is in.
+
 ## Serving benchmark (stage 3)
 
 Stage 3 serves the model over HTTP and drives it at several concurrency levels. The serving stack is four processes: the HTTP frontend, a tokenizer, the engine (which owns the model and runs one request at a time, FIFO), and a detokenizer. They talk over ZMQ `PUSH`/`PULL` sockets on local `ipc://` addresses. The benchmark runs the frontend on 127.0.0.1 and starts the others itself. Run from the repo root (on the GPU VM, ideally in tmux, since the concurrency-64 runs take several minutes). Run both APIs:
@@ -242,7 +322,41 @@ poetry run python -m bench.plot_compare results/stage-03-token-<commit>/result.j
 
 Each run writes `results/stage-03-<api>-<commit>/result.json`. Options: `--requests` (measured per configuration, default 64), `--warmup` (default 2), `--port` (default 8000). The result file records whether the served output matched direct generation for the first request, and the tokenizer timings for the completions run. The charts are `http_latency.png` and `http_throughput.png`.
 
-Workload: seeded random ids drawn from single-token ASCII pieces (`ascii_token_pool`), so the same token sequence reaches the model in both runs. This differs from the stage 1 workload (random ids below `vocab - 1024`), so stage 3 numbers are not comparable with stage 1 directly. The completions run decodes the ids to text before sending; `prompt_token_mismatches` in each config counts requests where the server's tokenization changed the length. It should be 0.
+Workload: seeded random ids drawn from single-token ASCII pieces (`ascii_token_pool`), so the token route gets the same ids the generator drew. The completions route does not: see the known issue below. This differs from the stage 1 workload (random ids below `vocab - 1024`), so stage 3 numbers are not comparable with stage 1 directly. The completions run decodes the ids to text before sending; `prompt_token_mismatches` in each config counts requests where the server's tokenization changed the length. Non-zero values mean the completions prompt changed length. For the measured runs it did for almost every request.
+
+### Known issue: completions prompts change length
+
+The completions benchmark sends each prompt as text. The ids come from `ascii_token_pool`, which checks each piece on its own: each one decodes to text that encodes back to the same single id. The benchmark joins 128 pieces into one string, and the tokenizer re-encodes the whole string. Its pre-tokenizer groups neighbouring pieces differently, so the token count changes. Measured on Qwen3-0.6B with `prompt_len 128` and seed 0, the re-encoded prompts had 134, 132 and 131 tokens.
+
+What this affects:
+
+- **Labels:** a completions run's prompt length is not the labelled one. `prompt_token_mismatches` was 16 of 16 in the stage 6 runs.
+- **Text overhead:** the token route and the completions route send different ids, so their difference is not the cost of the text handling alone.
+- **Output check:** `served_matches_direct` compares against generation from the original ids, so it can fail for this reason, not because of the engine.
+- **Chunked prefill:** a prompt that is only a little longer than the budget left in a step splits into a chunk. Some runs show chunks for this reason, not because of the scheduler.
+
+Until this is fixed, use the token route for comparisons of scheduling and memory. The stage 5 and stage 6 comparisons are fair between their own runs, since both get the same text, but their absolute prompt lengths are not the labelled ones.
+
+```bash
+poetry run python -m bench.run_http --api token --stage 06-token \
+    --prompt-lens 128 --output-min 16 --output-max 512 \
+    --concurrency 1 16 --requests 16 --warmup 1 \
+    --max-batch 16 --kv-budget-gib 1.0 --page-size 16 2>&1 | tee results/run-06-token.log
+```
+
+To check the lengths for a workload, run:
+
+```bash
+poetry run python - <<'EOF'
+from transformers import AutoTokenizer
+from bench.workload import make_requests, ascii_token_pool
+tok = AutoTokenizer.from_pretrained("weights/Qwen3-0.6B")
+pool = ascii_token_pool(tok, 151936)
+reqs = make_requests(vocab_size=151936, prompt_len=128, output_len=16, count=3, seed=0, pool=pool)
+for r in reqs:
+    print(len(r.prompt_ids), len(tok.encode(tok.decode(r.prompt_ids), add_special_tokens=False)))
+EOF
+```
 
 ### API
 
@@ -301,6 +415,7 @@ impl/
   loader.py        build model + load safetensors weights
   sampling.py      next-token choice: greedy, or temperature / top-k / top-p
   kv_cache.py      preallocated per-layer keys and values for one request (stage 4)
+  paged_kv.py      page pool and per-request block table, for paged KV (stage 6)
   generate.py      generation loop, KV cache on by default (use_cache=False is stage 1); greedy is temperature 0
   tokenizer.py     text <-> ids with the model's tokenizer; streaming detokenizer (stage 3)
   server.py        frontend (HTTP): OpenAI-style /v1/completions and /v1/chat/completions, /generate; reply listener (stage 3)
@@ -330,6 +445,8 @@ tests/
   test_generate_cancel.py  generate() stops when its cancel event is set (no weights)
   test_detokenizer.py  streamed text deltas add up to the full decode (no weights)
   test_kv_cache.py     cached logits and tokens match the no-cache forward; chunked prefill; capacity (tiny random model)
+  test_paged_kv.py     paged decoding matches the contiguous cache; batched paged decode; recomputation after preemption (tiny random model)
+  test_preemption.py   optimistic admission, preemption, replay and un-admission on a real page pool (no model)
   test_batch.py        batched decode matches one request at a time; scheduler admission rules and worked schedule (tiny random model)
   test_stats.py        step records, totals, reset and snapshot (no model)
   test_plot_http.py    HTTP benchmark charts, including the step charts (synthetic results)
@@ -345,3 +462,4 @@ To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass 
 - [x] Stage 3: HTTP serving with streaming (concurrency sweep)
 - [ ] Stage 4: KV cache (output 64/256/1024, cache on vs off)
 - [ ] Stage 5: continuous batching (sampled output 16 to 512, concurrency 16 and 64, batch vs one-at-a-time)
+- [ ] Stage 6: paged KV cache (page pool and block table; utilization against the contiguous baseline)
