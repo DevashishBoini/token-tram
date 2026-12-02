@@ -102,12 +102,12 @@ def test_reservations_round_up_to_whole_pages():
     assert s.tokens_needed(job) == 32  # 30 positions -> two pages of 16
 
 
-@torch.no_grad()
-def test_paged_batched_decode_matches_contiguous_per_row():
+def check_batched_paged_decode(before_pool=lambda: None):
     """Several requests of different lengths decoded together on pages: same logits as each one
-    decoded alone on a contiguous cache."""
+    decoded alone on a contiguous cache. before_pool runs after the model is built, before the pool."""
     model = make_model()
     prompts = [torch.randint(0, CFG.vocab_size, (n,)) for n in (3, 7, 5)]
+    before_pool()
     pool = make_pool(num_pages=32)
     paged = [pool.new_cache() for _ in prompts]
     model.prefill_batch(prompts, paged)
@@ -120,6 +120,11 @@ def test_paged_batched_decode_matches_contiguous_per_row():
         single = model(nxt[i].view(1, 1), logits_to_keep=1, cache=alone)[0, -1]
         torch.testing.assert_close(batched[i], single, atol=1e-5, rtol=1e-5)
     assert [c.length for c in paged] == [len(p) + 1 for p in prompts]
+
+
+@torch.no_grad()
+def test_paged_batched_decode_matches_contiguous_per_row():
+    check_batched_paged_decode()
 
 
 @torch.no_grad()
@@ -211,9 +216,12 @@ def test_share_swaps_in_the_trees_pages_and_frees_the_duplicates():
 @torch.no_grad()
 def test_batched_decode_does_not_depend_on_what_memory_held_before(monkeypatch):
     """Padding and the unwritten tail of a page are masked in attention, but a masked NaN still poisons
-    the result (0 x NaN). Fresh pool memory is made NaN here, as leftover GPU memory can be."""
+    the result (0 x NaN). Memory handed out by torch.empty is NaN here, as leftover GPU memory can be;
+    the pool must not rely on it."""
     real_empty = torch.empty
-    monkeypatch.setattr(torch, "empty", lambda *a, **k: (
-        torch.full(a, float("nan"), **k) if k.get("dtype", torch.float32).is_floating_point()
-        else real_empty(*a, **k)))
-    test_paged_batched_decode_matches_contiguous_per_row()
+
+    def poisoned_empty(*size, dtype=None, **kwargs):
+        out = real_empty(*size, dtype=dtype, **kwargs)
+        return out.fill_(float("nan")) if out.is_floating_point() else out
+
+    check_batched_paged_decode(lambda: monkeypatch.setattr(torch, "empty", poisoned_empty))
