@@ -32,7 +32,7 @@ def make_addresses() -> dict[str, str]:
 
 def _engine_main(model_path, device, eos, addrs, max_queue, buffer_tokens, stall_timeout_s,
                  max_batch, kv_budget_bytes, prefill_token_budget, overlap, paged_kv, page_size,
-                 optimistic_admission, conn):
+                 optimistic_admission, prefix_cache, conn):
     setup_logging()
     from impl.loader import load_model
 
@@ -46,7 +46,7 @@ def _engine_main(model_path, device, eos, addrs, max_queue, buffer_tokens, stall
     run_engine(model, device, eos, addrs, max_queue, buffer_tokens, stall_timeout_s,
                max_batch, kv_budget_bytes, kv_bytes_per_token,
                prefill_token_budget=prefill_token_budget, overlap=overlap, paged_kv=paged_kv, page_size=page_size,
-               optimistic_admission=optimistic_admission,
+               optimistic_admission=optimistic_admission, prefix_cache=prefix_cache,
                max_seq_len=cfg.max_position_embeddings, control_conn=conn)
 
 
@@ -68,7 +68,8 @@ class Pipeline:
     def __init__(self, model_path: str, device: str, eos_token_ids, max_queue: int,
                  buffer_tokens: int, stall_timeout_s: float, max_batch: int, kv_budget_bytes: int,
                  prefill_token_budget: int = 1024, overlap: bool = True,
-                 paged_kv: bool = True, page_size: int = 16, optimistic_admission: bool = True):
+                 paged_kv: bool = True, page_size: int = 16, optimistic_admission: bool = True,
+                 prefix_cache: bool = False):
         self.addrs = make_addresses()
         ctx = mp.get_context("spawn")
         self._control, child_conn = ctx.Pipe()
@@ -76,7 +77,7 @@ class Pipeline:
             ctx.Process(target=_engine_main, daemon=True, args=(
                 model_path, device, tuple(eos_token_ids), self.addrs, max_queue,
                 buffer_tokens, stall_timeout_s, max_batch, kv_budget_bytes,
-                prefill_token_budget, overlap, paged_kv, page_size, optimistic_admission, child_conn)),
+                prefill_token_budget, overlap, paged_kv, page_size, optimistic_admission, prefix_cache, child_conn)),
             ctx.Process(target=_tokenizer_main, args=(model_path, self.addrs), daemon=True),
             ctx.Process(target=_detokenizer_main, args=(model_path, self.addrs), daemon=True),
         ]
