@@ -206,3 +206,14 @@ def test_share_swaps_in_the_trees_pages_and_frees_the_duplicates():
     assert cache.pages == [tree_page, mine[1]] and cache.shared == 2
     assert pool.free_pages == 8 - 3 + 1  # the duplicate went back; the tree's page and the other two stay out
     assert cache.slot_ids[:4].tolist() == [tree_page * 4 + i for i in range(4)]
+
+
+@torch.no_grad()
+def test_batched_decode_does_not_depend_on_what_memory_held_before(monkeypatch):
+    """Padding and the unwritten tail of a page are masked in attention, but a masked NaN still poisons
+    the result (0 x NaN). Fresh pool memory is made NaN here, as leftover GPU memory can be."""
+    real_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: (
+        torch.full(a, float("nan"), **k) if k.get("dtype", torch.float32).is_floating_point()
+        else real_empty(*a, **k)))
+    test_paged_batched_decode_matches_contiguous_per_row()

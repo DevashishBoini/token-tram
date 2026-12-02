@@ -24,9 +24,11 @@ class PagePool:
     def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, num_pages: int,
                  page_size: int, device: torch.device | str, dtype: torch.dtype):
         slots = num_pages * page_size
-        self.k = [torch.empty(slots, num_kv_heads, head_dim, device=device, dtype=dtype)
+        # Zeros, not torch.empty: a batched read gathers padding and the unwritten tail of a page, and
+        # attention masks them with weight 0. Zero times leftover NaN or inf memory is still NaN.
+        self.k = [torch.zeros(slots, num_kv_heads, head_dim, device=device, dtype=dtype)
                   for _ in range(num_layers)]
-        self.v = [torch.empty(slots, num_kv_heads, head_dim, device=device, dtype=dtype)
+        self.v = [torch.zeros(slots, num_kv_heads, head_dim, device=device, dtype=dtype)
                   for _ in range(num_layers)]
         self.page_size = page_size
         self.num_pages = num_pages
