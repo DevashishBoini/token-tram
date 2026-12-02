@@ -66,7 +66,7 @@ def serve(eos_token_ids=(), max_queue=256, buffer_tokens=64, stall_timeout_s=30.
     model, tok = NextTokenModel(), FakeTokenizer()
     threading.Thread(target=run_engine, daemon=True, args=(
         model, "cpu", eos_token_ids, addrs, max_queue, buffer_tokens, stall_timeout_s,
-        max_batch, kv_budget_bytes, 1), kwargs={"overlap": overlap, "max_seq_len": max_seq_len}).start()
+        max_batch, kv_budget_bytes, 1), kwargs={"overlap": overlap, "max_seq_len": max_seq_len, "paged_kv": False}).start()
     # kv_bytes_per_token=1: the stand-in has no cache
     threading.Thread(target=run_tokenizer, args=(tok, addrs), daemon=True).start()
     threading.Thread(target=run_detokenizer, args=(tok, addrs), daemon=True).start()

@@ -28,8 +28,17 @@ is cancelled.
 Output limits: a request's output is capped at max_seq_len minus its prompt length. A prompt
 that already fills the context is rejected.
 
+Memory: by default the KV cache is paged (impl/paged_kv.py). One pool of pages is sized from the KV
+budget at start-up. Admission is optimistic: a request is admitted when its prompt's pages are free,
+and it takes pages as it grows. When the pool runs out, the most recently admitted request that
+holds pages is preempted: its pages are freed, and it is requeued to recompute its sequence. Its
+output so far is kept, so the tokens it produces afterwards are the same. optimistic_admission=False
+reserves each request's worst case at admission instead, and paged_kv=False keeps one contiguous
+buffer per request, reserved the same way.
+
 Tracing: every launched step is recorded (impl/stats.py): its kind, the requests and tokens it
-carried, how many prefill pieces were partial prompts, and the running and waiting counts.
+carried, how many prefill pieces were partial prompts, the running and waiting counts, and the
+memory figures. Preemptions are counted.
 
 control_conn (a multiprocessing connection) is for the benchmark: peak memory, direct generation
 for correctness checks, and step statistics ("stats" returns them, "reset_stats" clears them).
@@ -51,6 +60,7 @@ import zmq
 from torch import nn
 
 from impl.generate import generate
+from impl.paged_kv import PagePool
 from impl.pipeline.messages import Abort, Ack, Event, Request
 from impl.sampling import sample_token_tensor
 from impl.scheduler import Job, Scheduler
@@ -83,6 +93,9 @@ def run_engine(
     prefill_token_budget: int = 1024,
     overlap: bool = True,
     max_seq_len: int | None = None,
+    paged_kv: bool = True,
+    page_size: int = 16,
+    optimistic_admission: bool = True,
     control_conn: Connection | None = None,
 ) -> None:
     ctx = zmq.Context()
@@ -97,11 +110,31 @@ def run_engine(
     poller.register(control, zmq.POLLIN)
 
     eos = tuple(eos_token_ids)
-    kv_budget_tokens = kv_budget_bytes // kv_bytes_per_token  # the scheduler counts token positions
-    sched = Scheduler(max_batch, kv_budget_tokens, max_queue)
+    pool: PagePool | None = None
+    if paged_kv:  # one pool of pages sized by the budget; requests take pages as they grow
+        cfg = model.config
+        num_pages = kv_budget_bytes // (page_size * kv_bytes_per_token)
+        pool = PagePool(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim, num_pages, page_size,
+                        device=device, dtype=next(model.parameters()).dtype)
+        kv_budget_tokens = num_pages * page_size
+        sched = Scheduler(max_batch, kv_budget_tokens, max_queue, page_size=page_size,
+                          optimistic=optimistic_admission, free_pages=lambda: pool.free_pages)
+    else:  # contiguous: a request reserves its whole sequence as one buffer
+        kv_budget_tokens = kv_budget_bytes // kv_bytes_per_token  # the scheduler counts token positions
+        sched = Scheduler(max_batch, kv_budget_tokens, max_queue)
     jobs: dict[str, Job] = {}  # live requests (waiting or running) by uid
     aborted: set[str] = set()  # aborts that arrived before their request did
     stats = EngineStats()
+
+    def usage() -> dict:
+        """Memory figures for the step records: reserved and stored positions, and what is allocated."""
+        used = sum(j.cache.length for j in sched.running if j.cache is not None)
+        if pool is not None:
+            pages = pool.used_pages
+            return {"reserved": sched.reserved_tokens, "used": used, "pages_used": pages,
+                    "allocated": pages * pool.page_size}
+        return {"reserved": sched.reserved_tokens, "used": used, "pages_used": 0,
+                "allocated": sched.reserved_tokens}  # contiguous: each request holds its reservation
 
     def handle(msg) -> None:
         if isinstance(msg, Request):
@@ -185,6 +218,7 @@ def run_engine(
         req = job.request
         job.credits -= 1
         job.count += 1
+        job.generated.append(token)
         job.last = token
         events.send_pyobj(Event("token", req.uid, token=token))
         if not req.ignore_eos and token in eos:
@@ -212,18 +246,72 @@ def run_engine(
             else:
                 job.blocked_since = None
 
+    # ----- pages: planning, trimming and preemption (paged layout only) -----
+
+    def prefill_need(plan: list[tuple[Job, int]]) -> int:
+        return sum(sched.plan_pages(job, n) for job, n in plan)
+
+    def decode_ready() -> list[Job]:
+        """The requests the next decode step would include, in admission order."""
+        ready: list[Job] = []
+        for job in sched.running:
+            if not job.decoding or job.cancelled:
+                continue
+            if job.credits - job.inflight <= 0:  # every credit is already spent or in flight
+                continue
+            if job.count + job.inflight >= job.request.max_new_tokens:  # the length limit is known now
+                continue
+            ready.append(job)
+        return ready
+
+    def decode_need() -> int:
+        return sum(j.cache.pages_needed(j.cache.length + 1) for j in decode_ready())
+
+    def fit_plan(plan: list[tuple[Job, int]]) -> list[tuple[Job, int]]:
+        """Keep the longest prefix of the plan that fits the free pages, in plan order. The admissions
+        that do not fit go back to the front of the queue, in their original order (FIFO holds)."""
+        kept: list[tuple[Job, int]] = []
+        budget = pool.free_pages
+        for i, (job, n) in enumerate(plan):
+            need = sched.plan_pages(job, n)
+            if need <= budget:
+                kept.append((job, n))
+                budget -= need
+                continue
+            for later, _ in reversed(plan[i:]):  # give back the new admissions, last one first
+                if later.cache is None and later.prefilled == 0:
+                    sched.unadmit(later)
+            break
+        return kept
+
+    def make_room(need: int, exclude: set[int]) -> None:
+        """Preempt the most recently admitted requests that hold pages until `need` pages are free.
+        Only called with no step in flight, so the victims' caches are settled."""
+        while pool.free_pages < need:
+            victim = next((j for j in reversed(sched.running)
+                           if id(j) not in exclude and j.cache is not None and j.cache.pages), None)
+            if victim is None:
+                logger.warning("pool short by %d page(s) with nothing left to preempt", need - pool.free_pages)
+                return
+            logger.info("preempting request %s after %d tokens: pool has %d of %d pages free",
+                        victim.request.uid, victim.count, pool.free_pages, pool.num_pages)
+            sched.preempt(victim)
+            stats.note_preemption()
+
     def launch_prefill(plan: list[tuple[Job, int]]) -> _Launched | None:
-        """Launch the planned prompt pieces in one packed pass. Returns the step if any request
-        produces a token in it (its prompt completes); the step's other pieces need no read."""
+        """Launch the planned pieces in one packed pass. Returns the step if any request produces a
+        token in it (its sequence completes and it is not recomputing after a preemption)."""
         prepared: list[tuple[Job, int]] = []
         for job, n in plan:
             req = job.request
-            if job.prefilled == 0:
+            if not job.started:
+                job.started = True
                 events.send_pyobj(Event("started", req.uid, text_mode=req.text_mode,
                                         queue_wait_ms=(time.perf_counter() - job.enqueued_at) * 1000))
             try:
-                if job.cache is None:  # reserve the whole sequence once, at the first chunk
-                    job.cache = model.new_cache(job.prompt_len + req.max_new_tokens)
+                if job.cache is None:  # paged: pages come as the sequence grows; contiguous: one buffer
+                    job.cache = (pool.new_cache() if pool is not None
+                                 else model.new_cache(job.prompt_len + req.max_new_tokens))
             except Exception as exc:
                 logger.exception("could not allocate the cache for request %s", req.uid)
                 job.error = str(exc)
@@ -233,12 +321,13 @@ def run_engine(
         if not prepared:
             return None
 
-        pieces = [torch.tensor(job.request.input_ids[job.prefilled:job.prefilled + n], device=device)
+        pieces = [torch.tensor(job.sequence[job.prefilled:job.prefilled + n], device=device)
                   for job, n in prepared]
-        completing = [job.prefilled + n == job.prompt_len for job, n in prepared]
+        completing = [job.prefilled + n == job.target_len for job, n in prepared]
+        samples = [finishes and job.replay is None for (job, _), finishes in zip(prepared, completing)]
         try:
-            logits = model.prefill_batch(pieces, [job.cache for job, _ in prepared], completing)
-            done = [job for (job, _), finishes in zip(prepared, completing) if finishes]
+            logits = model.prefill_batch(pieces, [job.cache for job, _ in prepared], samples)
+            done = [job for (job, _), s in zip(prepared, samples) if s]
             sampled = (torch.stack([sample(logits[row], job) for row, job in enumerate(done)])
                        if done else None)
         except Exception as exc:  # the batch failed: end these requests, keep the engine running
@@ -249,11 +338,13 @@ def run_engine(
             return None
         stats.record(StepKind.PREFILL, requests=len(prepared), tokens=sum(n for _, n in prepared),
                      chunked=sum(not finishes for finishes in completing),
-                     running=len(sched.running), waiting=len(sched.waiting))
-        for job, n in prepared:
+                     running=len(sched.running), waiting=len(sched.waiting), **usage())
+        for (job, n), finishes in zip(prepared, completing):
             job.prefilled += n
+            if finishes and job.replay is not None:
+                job.replay = None  # recomputed after a preemption: the next input is already known (job.last)
         if not done:
-            return None  # only intermediate chunks: nothing to read
+            return None  # only intermediate chunks, or recomputation: nothing to read
         for job in done:
             job.inflight += 1
         return _Launched(kind=StepKind.PREFILL, jobs=done, tokens=sampled)
@@ -264,15 +355,7 @@ def run_engine(
         A request already in prev (its token not read yet) takes that token from the device.
         Others take their last token read. Returns None if nothing can run.
         """
-        ready: list[Job] = []
-        for job in sched.running:  # admission order
-            if not job.decoding or job.cancelled:
-                continue
-            if job.credits - job.inflight <= 0:  # every credit is already spent or in flight
-                continue
-            if job.count + job.inflight >= job.request.max_new_tokens:  # the length limit is known now
-                continue
-            ready.append(job)
+        ready = decode_ready()
         if not ready:
             return None
 
@@ -284,7 +367,10 @@ def run_engine(
             src = torch.tensor([prev_rows[id(ready[i])] for i in carried], device=device)
             tokens[torch.tensor(carried, device=device)] = prev.tokens[src]
         try:
-            logits = model.decode_batch(tokens, [job.cache for job in ready])  # (B, vocab)
+            if pool is not None:  # one slot table for the batch, one scatter and gather per layer
+                logits = model.decode_paged(tokens, [job.cache for job in ready])
+            else:
+                logits = model.decode_batch(tokens, [job.cache for job in ready])  # (B, vocab)
             sampled = torch.stack([sample(logits[row], job) for row, job in enumerate(ready)])
         except Exception as exc:  # the batch failed: end these requests, keep the engine running
             logger.exception("decode step failed for %d request(s)", len(ready))
@@ -293,7 +379,7 @@ def run_engine(
                 end(job, "error")
             return None
         stats.record(StepKind.DECODE, requests=len(ready), tokens=len(ready), chunked=0,
-                     running=len(sched.running), waiting=len(sched.waiting))
+                     running=len(sched.running), waiting=len(sched.waiting), **usage())
         for job in ready:  # a request can have one step in flight already: this makes it two
             job.inflight += 1
         return _Launched(kind=StepKind.DECODE, jobs=ready, tokens=sampled)
@@ -342,6 +428,24 @@ def run_engine(
                 continue
             reap()
             plan = sched.next_prefill(prefill_token_budget)  # also admits waiting requests
+            if pool is not None:
+                if plan and prefill_need(plan) > pool.free_pages:
+                    if in_flight is not None:  # victims must have no step in flight
+                        read(in_flight)
+                        in_flight = None
+                    first_need = sched.plan_pages(*plan[0])
+                    make_room(prefill_need(plan), exclude={id(j) for j, _ in plan})
+                    plan = fit_plan(plan)
+                    if not plan and not any(j.decoding for j in sched.running):
+                        # nothing can decode and the first piece does not fit: free the newest holder
+                        # so the next plan can run (the requests here are all still prefilling)
+                        make_room(first_need, exclude=set())
+                        plan = []
+                if not plan and decode_need() > pool.free_pages:
+                    if in_flight is not None:
+                        read(in_flight)
+                        in_flight = None
+                    make_room(decode_need(), exclude=set())
             launched = launch_prefill(plan) if plan else launch_decode(in_flight)
             if in_flight is not None:
                 read(in_flight)  # the GPU is busy with `launched`: this read overlaps with it
