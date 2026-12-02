@@ -24,7 +24,13 @@ the decode set once its whole sequence is in the cache.
 Ordering: running requests keep admission order (`Job.seq`), and each decode step lists them in
 that order. Uids are random, so admission order is the stable choice.
 
-Prefix reuse (stage 7) comes later.
+Prefix reuse (optimistic admission, paged layout): with a prefix cache (impl/radix_cache.py), a
+request first looks up its sequence in the tree. The whole pages it finds are taken as its first
+pages, and only the rest is prefilled. The request locks what it matched for as long as it runs, so
+those pages cannot be evicted under it. At least one token is always left to prefill, because the
+step that finishes the prompt produces the logits of the first output token. Pages in the tree that no
+request holds count as free for admission: the engine evicts them when the pool needs the room.
+Full pages are given to the tree when a prompt is prefilled and again when the request ends.
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ from typing import Optional
 import torch
 
 from impl.pipeline.messages import Request
+from impl.radix_cache import Node, RadixCache
 
 
 @dataclass(eq=False)  # identity comparison: two jobs are never equal, even with the same fields
@@ -58,6 +65,8 @@ class Job:
     replay: Optional[list[int]] = None  # after a preemption: prompt + output so far, to recompute
     preemptions: int = 0
     started: bool = False  # the "started" event has been sent (once, even after a preemption)
+    prefix_node: Optional[Node] = None  # the prefix tree node this request holds a lock on
+    shared: list[int] = field(default_factory=list)  # pages it takes from the tree, in order
     error: str = ""
     blocked_since: Optional[float] = None  # when credits last ran out (stall timer)
 
@@ -86,15 +95,19 @@ class Job:
 
 class Scheduler:
     def __init__(self, max_batch: int, kv_budget_tokens: int, max_queue: int, page_size: int = 1,
-                 optimistic: bool = False, free_pages: Callable[[], int] | None = None):
+                 optimistic: bool = False, free_pages: Callable[[], int] | None = None,
+                 prefix: RadixCache | None = None):
         if optimistic and free_pages is None:
             raise ValueError("optimistic admission needs the pool's free page count")
+        if prefix is not None and not optimistic:
+            raise ValueError("the prefix cache needs optimistic admission")
         self.max_batch = max_batch
         self.kv_budget_tokens = kv_budget_tokens
         self.max_queue = max_queue
         self.page_size = page_size  # reservations and pages are whole pages
         self.optimistic = optimistic
-        self.free_pages = free_pages
+        self.free_pages = free_pages  # pages the pool can give: free ones, plus evictable cached ones
+        self.prefix = prefix
         self.waiting: deque[Job] = deque()  # FIFO: arrival order
         self.running: list[Job] = []  # admitted (prefilling or decoding), in admission order
         self.reserved_tokens = 0
@@ -126,10 +139,13 @@ class Scheduler:
             return None
         head = self.waiting[0]
         if self.optimistic:
+            self._take_prefix(head)  # lock first: what it matched must not count as evictable below
             # one page of headroom per running request, so an admission does not push the pool
             # straight into preemption on the next step
             headroom = len(self.running)
-            if self.pages_for(len(head.sequence)) + headroom > self.free_pages() - pending_pages:
+            need = self.pages_for(len(head.sequence)) - len(head.shared)
+            if need + headroom > self.free_pages() - pending_pages:
+                self._drop_prefix(head)
                 return None  # not enough free pages for the head of the queue; do not skip ahead
             self.waiting.popleft()
             head.reserved = 0
@@ -145,12 +161,51 @@ class Scheduler:
         self.running.append(head)
         return head
 
+    def _take_prefix(self, job: Job) -> None:
+        """Match the job's sequence in the tree and lock what matched. The job then starts after it."""
+        if self.prefix is None:
+            return
+        ps = self.page_size
+        limit = (len(job.sequence) - 1) // ps * ps  # leave at least one token to prefill
+        if limit <= 0:
+            return
+        node, pages = self.prefix.match(job.sequence[:limit])
+        if pages:
+            self.prefix.lock(node)
+            job.prefix_node, job.shared, job.prefilled = node, pages, len(pages) * ps
+
+    def _drop_prefix(self, job: Job) -> None:
+        if job.prefix_node is not None:
+            self.prefix.unlock(job.prefix_node)
+        job.prefix_node, job.shared, job.prefilled = None, [], 0
+
+    def publish(self, job: Job) -> None:
+        """Give the job's full pages to the tree, so later requests with the same tokens can use them.
+
+        Only positions whose keys and values are stored and whose tokens are known are given: the
+        stored length can run ahead of the tokens read, by a step in flight. The job locks the new end
+        of its prefix and drops the old one, and its cache continues from the tree's pages.
+        """
+        if self.prefix is None or job.cache is None:
+            return
+        ps = self.page_size
+        known = list(job.request.input_ids) + job.generated
+        n = min(job.cache.length, len(known)) // ps
+        if n <= 0:
+            return
+        final, unused, node = self.prefix.insert(known[:n * ps], job.cache.pages[:n])
+        job.cache.share(final, unused)
+        self.prefix.lock(node)
+        if job.prefix_node is not None:
+            self.prefix.unlock(job.prefix_node)
+        job.prefix_node, job.shared = node, final
+
     def plan_pages(self, job: Job, take: int) -> int:
         """Pages a prefill piece of `take` positions needs beyond what the job already holds.
         Only optimistic admission counts pages; reserve admission has already set the room aside."""
         if not self.optimistic:
             return 0
-        have = len(job.cache.pages) if job.cache is not None else 0
+        have = len(job.cache.pages) if job.cache is not None else len(job.shared)  # shared pages cost nothing
         return max(0, self.pages_for(job.prefilled + take) - have)
 
     def next_prefill(self, token_budget: int) -> list[tuple[Job, int]]:
@@ -174,7 +229,7 @@ class Scheduler:
             job = self.admit_next(pending)
             if job is None:
                 break
-            take = min(job.target_len, left)
+            take = min(job.target_len - job.prefilled, left)  # a prefix hit starts after the cached part
             plan.append((job, take))
             pending += self.plan_pages(job, take)
             left -= take
@@ -205,9 +260,10 @@ class Scheduler:
 
     def unadmit(self, job: Job) -> None:
         """Take back an admission that did not run this step (no pages were taken for it yet)."""
-        assert job.cache is None and job.prefilled == 0
+        assert job.cache is None
         self.running.remove(job)
         self._give_back(job)
+        job.prefilled = 0
         self.waiting.appendleft(job)
 
     def _give_back(self, job: Job) -> None:
@@ -216,6 +272,9 @@ class Scheduler:
         if job.cache is not None and hasattr(job.cache, "free"):
             job.cache.free()  # paged: return the pages to the pool
         job.cache = None
+        if job.prefix_node is not None:  # the cached pages stay in the tree, and can be evicted now
+            self.prefix.unlock(job.prefix_node)
+        job.prefix_node, job.shared = None, []
 
     def release(self, job: Job) -> None:
         """A running request has finished (or been stopped): return its reservation and pages."""
