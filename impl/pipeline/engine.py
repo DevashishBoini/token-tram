@@ -51,6 +51,7 @@ import zmq
 from torch import nn
 
 from impl.generate import generate
+from impl.paged_kv import PagePool
 from impl.pipeline.messages import Abort, Ack, Event, Request
 from impl.sampling import sample_token_tensor
 from impl.scheduler import Job, Scheduler
@@ -83,6 +84,8 @@ def run_engine(
     prefill_token_budget: int = 1024,
     overlap: bool = True,
     max_seq_len: int | None = None,
+    paged_kv: bool = True,
+    page_size: int = 16,
     control_conn: Connection | None = None,
 ) -> None:
     ctx = zmq.Context()
@@ -97,8 +100,23 @@ def run_engine(
     poller.register(control, zmq.POLLIN)
 
     eos = tuple(eos_token_ids)
-    kv_budget_tokens = kv_budget_bytes // kv_bytes_per_token  # the scheduler counts token positions
-    sched = Scheduler(max_batch, kv_budget_tokens, max_queue)
+    pool: PagePool | None = None
+    if paged_kv:  # one pool of pages sized by the budget; requests take pages as they grow
+        cfg = model.config
+        num_pages = kv_budget_bytes // (page_size * kv_bytes_per_token)
+        pool = PagePool(cfg.num_layers, cfg.num_kv_heads, cfg.head_dim, num_pages, page_size,
+                        device=device, dtype=next(model.parameters()).dtype)
+        kv_budget_tokens = num_pages * page_size
+        sched = Scheduler(max_batch, kv_budget_tokens, max_queue, page_size=page_size)
+    else:  # contiguous: a request reserves its whole sequence as one buffer
+        kv_budget_tokens = kv_budget_bytes // kv_bytes_per_token  # the scheduler counts token positions
+        sched = Scheduler(max_batch, kv_budget_tokens, max_queue)
+
+    def usage() -> dict:
+        """Memory figures for the step records: reserved and stored positions, pages in use."""
+        used = sum(j.cache.length for j in sched.running if j.cache is not None)
+        return {"reserved": sched.reserved_tokens, "used": used,
+                "pages_used": pool.used_pages if pool is not None else 0}
     jobs: dict[str, Job] = {}  # live requests (waiting or running) by uid
     aborted: set[str] = set()  # aborts that arrived before their request did
     stats = EngineStats()
@@ -223,7 +241,8 @@ def run_engine(
                                         queue_wait_ms=(time.perf_counter() - job.enqueued_at) * 1000))
             try:
                 if job.cache is None:  # reserve the whole sequence once, at the first chunk
-                    job.cache = model.new_cache(job.prompt_len + req.max_new_tokens)
+                    job.cache = (pool.new_cache() if pool is not None
+                                 else model.new_cache(job.prompt_len + req.max_new_tokens))
             except Exception as exc:
                 logger.exception("could not allocate the cache for request %s", req.uid)
                 job.error = str(exc)
@@ -249,7 +268,7 @@ def run_engine(
             return None
         stats.record(StepKind.PREFILL, requests=len(prepared), tokens=sum(n for _, n in prepared),
                      chunked=sum(not finishes for finishes in completing),
-                     running=len(sched.running), waiting=len(sched.waiting))
+                     running=len(sched.running), waiting=len(sched.waiting), **usage())
         for job, n in prepared:
             job.prefilled += n
         if not done:
@@ -293,7 +312,7 @@ def run_engine(
                 end(job, "error")
             return None
         stats.record(StepKind.DECODE, requests=len(ready), tokens=len(ready), chunked=0,
-                     running=len(sched.running), waiting=len(sched.waiting))
+                     running=len(sched.running), waiting=len(sched.waiting), **usage())
         for job in ready:  # a request can have one step in flight already: this makes it two
             job.inflight += 1
         return _Launched(kind=StepKind.DECODE, jobs=ready, tokens=sampled)
