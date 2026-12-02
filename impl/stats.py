@@ -28,6 +28,9 @@ class StepRecord:
     chunked: int  # prefill pieces that are only part of their prompt (0 for decode)
     running: int  # requests admitted when the step was launched
     waiting: int  # requests still queued when the step was launched
+    reserved: int  # token positions reserved for the running requests
+    used: int  # token positions actually stored for the running requests
+    pages_used: int  # pages in use in the paged pool (0 for the contiguous cache)
 
 
 class EngineStats:
@@ -39,11 +42,17 @@ class EngineStats:
         self._t0 = self._clock()
         self.steps: list[StepRecord] = []
         self.max_running = 0
+        self.peak_reserved = 0
+        self.peak_used = 0
+        self.peak_pages_used = 0
 
     def record(self, kind: StepKind, *, requests: int, tokens: int, chunked: int,
-               running: int, waiting: int) -> None:
+               running: int, waiting: int, reserved: int = 0, used: int = 0, pages_used: int = 0) -> None:
         self.steps.append(StepRecord(kind.value, self._clock() - self._t0, requests, tokens,
-                                     chunked, running, waiting))
+                                     chunked, running, waiting, reserved, used, pages_used))
+        self.peak_reserved = max(self.peak_reserved, reserved)
+        self.peak_used = max(self.peak_used, used)
+        self.peak_pages_used = max(self.peak_pages_used, pages_used)
         self.max_running = max(self.max_running, running)
 
     def summary(self) -> dict:
@@ -64,6 +73,10 @@ class EngineStats:
             "avg_decode_batch": sum(s.requests for s in decode) / len(decode) if decode else 0.0,
             "max_decode_batch": max((s.requests for s in decode), default=0),
             "max_running": self.max_running,
+            "peak_reserved_positions": self.peak_reserved,
+            "peak_used_positions": self.peak_used,
+            "peak_pages_used": self.peak_pages_used,
+            "utilization": self.peak_used / self.peak_reserved if self.peak_reserved else 0.0,
         }
 
     def snapshot(self) -> dict:
