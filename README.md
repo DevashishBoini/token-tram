@@ -227,6 +227,69 @@ What to compare:
 
 Before reading any number, check that `served_matches_direct` is `true` in each result file.
 
+## Paged KV cache (stage 6)
+
+A contiguous cache reserves one buffer per request, sized for its whole sequence. Short answers leave most of that buffer unused, and the reserved space can't be given to anyone else. The paged cache splits memory into pages of `--page-size` token positions, takes them from one pool as the sequence grows, and returns them when the request ends. This follows Chapter 7 of the course (blocks, block table, logical-to-physical mapping).
+
+**How it works here** (`impl/paged_kv.py`):
+
+- **Pool:** one `PagePool` per model. It holds `num_pages` pages for every layer, sized from `--kv-budget-gib`, and is allocated once at start-up.
+- **Block table:** each request's `PagedCache` keeps the list of its pages. Position `p` lives in page `pages[p // page_size]` at offset `p % page_size`.
+- **Growth:** pages are taken when a step writes positions past the last page. Nothing is reserved in physical memory up front.
+- **Release:** a request that ends returns its pages to the pool.
+- **Reads:** attention needs one contiguous view, so each step gathers the request's keys and values from its pages. PagedAttention reads pages inside the kernel; this copies the history every step instead. That copy is the cost of paging here, and the benchmark measures it.
+
+**Admission** is unchanged in spirit: a request is admitted only if its whole sequence fits the reservation, now rounded up to whole pages. A running request therefore never runs out of pages. Paging changes how much of the reservation is physically used, not how many requests are admitted. The step statistics record the difference: `summary.engine.utilization` is the peak positions stored over the peak positions reserved.
+
+**Contiguous baseline:** `--contiguous-kv` keeps one buffer per request, as in stage 5. The result file records the layout (`kv_layout`).
+
+Tests: `tests/test_paged_kv.py` checks that paged decoding, chunked prefill and batched decoding give the same logits as the contiguous cache across page boundaries, and checks page accounting, release, pool exhaustion and page-rounded reservations.
+
+### Commands for stage 6
+
+Same 4 GB settings as stage 5: one prompt length, 16 requests per configuration, a 1.0 GiB KV budget.
+
+Correctness gate:
+
+```bash
+mkdir -p results
+poetry run pytest tests/ -v
+```
+
+Paged run (the default layout):
+
+```bash
+poetry run python -m bench.run_http --api completions --stage 06-paged \
+    --prompt-lens 128 --output-min 16 --output-max 512 \
+    --concurrency 1 16 --requests 16 --warmup 1 \
+    --max-batch 16 --kv-budget-gib 1.0 --page-size 16 2>&1 | tee results/run-06-paged.log
+```
+
+Contiguous baseline, the same workload:
+
+```bash
+poetry run python -m bench.run_http --api completions --stage 06-contig --contiguous-kv \
+    --prompt-lens 128 --output-min 16 --output-max 512 \
+    --concurrency 1 16 --requests 16 --warmup 1 \
+    --max-batch 16 --kv-budget-gib 1.0 2>&1 | tee results/run-06-contig.log
+```
+
+Comparison, one chart and a table with the KV utilization column. Replace `<commit>` with the hash in each run's `wrote ...` line:
+
+```bash
+poetry run python -m bench.compare_runs --out results/stage-06-compare \
+    paged=results/stage-06-paged-completions-<commit>/result.json \
+    contig=results/stage-06-contig-completions-<commit>/result.json
+```
+
+What to compare:
+
+- **Memory:** `KV used/reserved` in the table. The paged run's ratio should be higher, since only stored positions take physical pages. The contiguous ratio shows the waste the reservation causes.
+- **Speed:** E2E p50, tok/s and ITL at concurrency 16. The gather copy shows up here as ITL that grows with output length. If the gap is large, that is the cost of reading pages without a kernel.
+- **Concurrency:** should match between the two runs, since admission is the same. A different count would be a bug.
+
+Paging by itself does not admit more requests. Admitting more than the worst case would need preemption, which is a later step.
+
 ## Serving benchmark (stage 3)
 
 Stage 3 serves the model over HTTP and drives it at several concurrency levels. The serving stack is four processes: the HTTP frontend, a tokenizer, the engine (which owns the model and runs one request at a time, FIFO), and a detokenizer. They talk over ZMQ `PUSH`/`PULL` sockets on local `ipc://` addresses. The benchmark runs the frontend on 127.0.0.1 and starts the others itself. Run from the repo root (on the GPU VM, ideally in tmux, since the concurrency-64 runs take several minutes). Run both APIs:
@@ -301,6 +364,7 @@ impl/
   loader.py        build model + load safetensors weights
   sampling.py      next-token choice: greedy, or temperature / top-k / top-p
   kv_cache.py      preallocated per-layer keys and values for one request (stage 4)
+  paged_kv.py      page pool and per-request block table, for paged KV (stage 6)
   generate.py      generation loop, KV cache on by default (use_cache=False is stage 1); greedy is temperature 0
   tokenizer.py     text <-> ids with the model's tokenizer; streaming detokenizer (stage 3)
   server.py        frontend (HTTP): OpenAI-style /v1/completions and /v1/chat/completions, /generate; reply listener (stage 3)
@@ -330,6 +394,7 @@ tests/
   test_generate_cancel.py  generate() stops when its cancel event is set (no weights)
   test_detokenizer.py  streamed text deltas add up to the full decode (no weights)
   test_kv_cache.py     cached logits and tokens match the no-cache forward; chunked prefill; capacity (tiny random model)
+  test_paged_kv.py     paged decoding matches the contiguous cache; page accounting; pool exhaustion (tiny random model)
   test_batch.py        batched decode matches one request at a time; scheduler admission rules and worked schedule (tiny random model)
   test_stats.py        step records, totals, reset and snapshot (no model)
   test_plot_http.py    HTTP benchmark charts, including the step charts (synthetic results)
@@ -345,3 +410,4 @@ To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass 
 - [x] Stage 3: HTTP serving with streaming (concurrency sweep)
 - [ ] Stage 4: KV cache (output 64/256/1024, cache on vs off)
 - [ ] Stage 5: continuous batching (sampled output 16 to 512, concurrency 16 and 64, batch vs one-at-a-time)
+- [ ] Stage 6: paged KV cache (page pool and block table; utilization against the contiguous baseline)
