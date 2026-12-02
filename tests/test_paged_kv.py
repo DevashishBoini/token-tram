@@ -161,3 +161,48 @@ def test_paged_decode_single_request_matches_contiguous():
     torch.testing.assert_close(model.decode_paged(nxt, [paged])[0],
                                model(nxt.view(1, 1), logits_to_keep=1, cache=alone)[0, -1],
                                atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_adopted_prefix_gives_the_same_logits_as_a_full_prefill():
+    """A request that starts from another request's full pages, and prefills only the rest of its
+    prompt, must get the logits of prefilling the whole prompt itself."""
+    model = make_model()
+    prompt = torch.randint(0, CFG.vocab_size, (1, 11))  # two full pages of 4, then 3 more
+    pool = make_pool(num_pages=16)
+
+    owner = pool.new_cache()
+    model(prompt[:, :8], logits_to_keep=1, cache=owner)  # computes the shared prefix
+    reader = pool.new_cache()
+    reader.adopt(owner.pages[:2])
+    assert reader.length == 8 and reader.shared == 2
+    resumed = model(prompt[:, 8:], logits_to_keep=1, cache=reader)
+
+    full = model(prompt, logits_to_keep=1, cache=make_pool(num_pages=16).new_cache())
+    torch.testing.assert_close(resumed, full, atol=1e-5, rtol=1e-5)
+    assert len(reader.pages) == 3 and reader.pages[:2] == owner.pages[:2]
+
+
+def test_free_returns_only_the_pages_the_cache_owns():
+    pool = make_pool(num_pages=8)
+    owner = pool.new_cache()
+    with torch.no_grad():
+        make_model()(torch.randint(0, CFG.vocab_size, (1, 8)), cache=owner)  # two pages
+    reader = pool.new_cache()
+    reader.adopt(owner.pages)
+    reader.ensure(12)  # one page of its own
+    assert pool.used_pages == 3
+    reader.free()
+    assert pool.used_pages == 2  # the shared pages stay where they were
+
+
+def test_share_swaps_in_the_trees_pages_and_frees_the_duplicates():
+    pool = make_pool(num_pages=8)
+    cache = pool.new_cache()
+    cache.ensure(8)  # two own pages
+    mine = list(cache.pages)
+    tree_page = pool.alloc(1)[0]  # a page the tree holds for the same first four tokens
+    cache.share([tree_page, mine[1]], unused=[mine[0]])
+    assert cache.pages == [tree_page, mine[1]] and cache.shared == 2
+    assert pool.free_pages == 8 - 3 + 1  # the duplicate went back; the tree's page and the other two stay out
+    assert cache.slot_ids[:4].tolist() == [tree_page * 4 + i for i in range(4)]

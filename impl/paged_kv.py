@@ -60,9 +60,34 @@ class PagedCache:
         self.pool = pool
         self.pages: list[int] = []  # the block table: logical page i is physical page pages[i]
         self.length = 0  # token positions stored so far
+        # The first `shared` pages belong to the prefix cache (impl/radix_cache.py), not to this request.
+        # They are full, never written here, and not freed here.
+        self.shared = 0
         # Pool slot of every position this cache owns, kept on the device and extended once per page.
         # Reads and writes index the pool with it, so no index is rebuilt per layer or per step.
         self.slot_ids = torch.empty(0, dtype=torch.long, device=pool.device)
+
+    def _slots(self, pages: list[int]) -> torch.Tensor:
+        ps = self.pool.page_size
+        base = torch.tensor(pages, dtype=torch.long, device=self.pool.device) * ps
+        return (base[:, None] + torch.arange(ps, device=self.pool.device)[None, :]).reshape(-1)
+
+    def adopt(self, pages: list[int]) -> None:
+        """Start from cached pages: their positions are already stored, so this cache begins after them."""
+        assert not self.pages and self.length == 0
+        self.pages = list(pages)
+        self.shared = len(pages)
+        self.length = len(pages) * self.pool.page_size
+        self.slot_ids = self._slots(self.pages)
+
+    def share(self, pages: list[int], unused: list[int]) -> None:
+        """Hand the first len(pages) pages to the prefix cache. `pages` are the tree's pages for those
+        positions, which replace this cache's own where the tree already had the same tokens; `unused`
+        are this cache's pages that the tree did not take, and return to the pool."""
+        self.pages[:len(pages)] = pages
+        self.shared = max(self.shared, len(pages))
+        self.pool.free(unused)
+        self.slot_ids = self._slots(self.pages)
 
     def pages_needed(self, end: int) -> int:
         """Pages this cache still needs before positions 0..end-1 have a home."""
@@ -74,10 +99,7 @@ class PagedCache:
         if needed:
             new = self.pool.alloc(needed)
             self.pages += new
-            ps = self.pool.page_size
-            base = torch.tensor(new, dtype=torch.long, device=self.pool.device) * ps
-            ids = (base[:, None] + torch.arange(ps, device=self.pool.device)[None, :]).reshape(-1)
-            self.slot_ids = torch.cat([self.slot_ids, ids])
+            self.slot_ids = torch.cat([self.slot_ids, self._slots(new)])
 
     def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Store this step's keys and values for one layer. Returns all keys and values so far,
@@ -100,9 +122,10 @@ class PagedCache:
         self.length += n
 
     def free(self) -> None:
-        """Return all of this request's pages to the pool."""
-        self.pool.free(self.pages)
+        """Return this request's own pages to the pool. Shared pages stay with the prefix cache."""
+        self.pool.free(self.pages[self.shared:])
         self.pages = []
+        self.shared = 0
         self.length = 0
         self.slot_ids = torch.empty(0, dtype=torch.long, device=self.pool.device)
 
