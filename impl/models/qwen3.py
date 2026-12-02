@@ -46,6 +46,12 @@ class Qwen3DecoderLayer(nn.Module):
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
+    def forward_paged_decode(self, x, cos, sin, pool, layer_idx, table, lengths, write) -> torch.Tensor:
+        x = x + self.self_attn.forward_paged_decode(self.input_layernorm(x), cos, sin, pool, layer_idx,
+                                                    table, lengths, write)
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x
+
     def forward_packed(self, x, cos, sin, caches, lengths, layer_idx: int) -> torch.Tensor:
         x = x + self.self_attn.forward_packed(self.input_layernorm(x), cos, sin, caches, lengths, layer_idx)
         x = x + self.mlp(self.post_attention_layernorm(x))
@@ -84,6 +90,28 @@ class Qwen3Model(nn.Module):
             x = layer.forward_batch(x, cos, sin, caches, i)
         for cache in caches:
             cache.advance(1)  # every row gained exactly one token
+        return self.norm(x)
+
+    def decode_paged(self, tokens: torch.Tensor, caches: list) -> torch.Tensor:
+        """One new token per request, all caches in one page pool. Returns hidden (B, 1, hidden).
+
+        Pages for the new position are taken here if the caller did not take them. The batch's slot
+        table is built once; every layer reuses it.
+        """
+        from impl.paged_kv import batch_slot_table
+
+        for c in caches:
+            c.ensure(c.length + 1)
+        pool = caches[0].pool
+        table, lengths = batch_slot_table(caches)
+        write = table[torch.arange(len(caches), device=tokens.device), lengths]  # each row's new slot
+        x = self.embed_tokens(tokens[:, None])
+        cos, sin = self.rotary(lengths)
+        cos, sin = cos[:, None, None, :], sin[:, None, None, :]
+        for i, layer in enumerate(self.layers):
+            x = layer.forward_paged_decode(x, cos, sin, pool, i, table, lengths, write)
+        for c in caches:
+            c.advance(1)
         return self.norm(x)
 
     def prefill_packed(self, token_lists: list[torch.Tensor], caches: list[KVCache]) -> torch.Tensor:
@@ -125,6 +153,11 @@ class Qwen3ForCausalLM(CausalLM):
     def decode_batch(self, tokens: torch.Tensor, caches: list[KVCache]) -> torch.Tensor:
         """Next-token logits for a batch of requests, one new token each: (B,) -> (B, vocab)."""
         hidden = self.model.decode_batch(tokens, caches)  # (B, 1, hidden)
+        return self.lm_head(hidden)[:, 0]
+
+    def decode_paged(self, tokens: torch.Tensor, caches: list) -> torch.Tensor:
+        """Next-token logits for a decode batch whose caches are paged: (B,) -> (B, vocab)."""
+        hidden = self.model.decode_paged(tokens, caches)
         return self.lm_head(hidden)[:, 0]
 
     def prefill_batch(

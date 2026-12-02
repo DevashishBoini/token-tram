@@ -1,0 +1,153 @@
+"""Paged KV cache: same results as the contiguous cache, and the pool's page accounting.
+Tiny random float32 model, no weights, so it runs on CPU."""
+
+import pytest
+import torch
+
+from impl.config import ModelConfig
+from impl.models.qwen3 import Qwen3ForCausalLM
+from impl.paged_kv import PagePool, PoolExhausted
+
+CFG = ModelConfig(
+    architecture="Qwen3ForCausalLM",
+    vocab_size=50,
+    hidden_size=32,
+    intermediate_size=64,
+    num_layers=2,
+    num_heads=4,
+    num_kv_heads=2,
+    head_dim=8,
+    max_position_embeddings=64,
+    rms_norm_eps=1e-6,
+    rope_theta=10000.0,
+    tie_word_embeddings=True,
+)
+
+
+def make_model() -> Qwen3ForCausalLM:
+    torch.manual_seed(0)
+    return Qwen3ForCausalLM(CFG).eval()
+
+
+def make_pool(num_pages: int, page_size: int = 4) -> PagePool:
+    return PagePool(CFG.num_layers, CFG.num_kv_heads, CFG.head_dim, num_pages, page_size,
+                    device="cpu", dtype=torch.float32)
+
+
+@torch.no_grad()
+def test_paged_decode_matches_contiguous_cache():
+    """Prefill and then decode several tokens, across page boundaries: the logits must match the
+    contiguous cache at every step."""
+    model = make_model()
+    prompt = torch.randint(0, CFG.vocab_size, (1, 6))  # spans two 4-position pages
+    tokens = torch.tensor([3, 17, 8, 41, 2])
+
+    contiguous = model.new_cache(6 + len(tokens))
+    paged = make_pool(num_pages=8).new_cache()
+    a = model(prompt, logits_to_keep=1, cache=contiguous)
+    b = model(prompt, logits_to_keep=1, cache=paged)
+    torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+    for t in tokens:
+        a = model(t.view(1, 1), logits_to_keep=1, cache=contiguous)
+        b = model(t.view(1, 1), logits_to_keep=1, cache=paged)
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+    assert paged.length == 6 + len(tokens)
+
+
+@torch.no_grad()
+def test_paged_chunked_prefill_and_batched_decode_match():
+    """A prompt split into chunks, packed with another request, then decoded in one batch, must
+    match the contiguous cache with the whole prompts prefilled at once."""
+    model = make_model()
+    prompts = [torch.randint(0, CFG.vocab_size, (n,)) for n in (5, 3)]
+    pool = make_pool(num_pages=16)
+    paged = [pool.new_cache(), pool.new_cache()]
+    model.prefill_batch([prompts[0][:2], prompts[1]], paged, [False, True])  # chunk 1 + the other request
+    model.prefill_batch([prompts[0][2:]], [paged[0]])                       # chunk 2 of the first request
+
+    reference = [model.new_cache(12), model.new_cache(12)]
+    model.prefill_batch(prompts, reference)
+
+    nxt = torch.tensor([9, 21])
+    torch.testing.assert_close(model.decode_batch(nxt, paged), model.decode_batch(nxt, reference),
+                               atol=1e-5, rtol=1e-5)
+
+
+def test_pool_allocates_and_frees_pages():
+    pool = make_pool(num_pages=4)
+    cache = pool.new_cache()
+    model = make_model()
+    with torch.no_grad():
+        model(torch.randint(0, CFG.vocab_size, (1, 6)), cache=cache)  # 6 positions = 2 pages of 4
+    assert len(cache.pages) == 2 and pool.used_pages == 2 and pool.free_pages == 2
+    cache.free()
+    assert pool.used_pages == 0 and pool.free_pages == 4 and cache.length == 0
+
+
+def test_pool_exhaustion_is_reported():
+    pool = make_pool(num_pages=1)
+    cache = pool.new_cache()
+    with pytest.raises(PoolExhausted):
+        with torch.no_grad():
+            make_model()(torch.randint(0, CFG.vocab_size, (1, 5)), cache=cache)  # needs 2 pages, 1 exists
+
+
+@torch.no_grad()
+def test_paged_batched_decode_matches_contiguous_per_row():
+    """Several requests of different lengths decoded together on pages: same logits as each one
+    decoded alone on a contiguous cache."""
+    model = make_model()
+    prompts = [torch.randint(0, CFG.vocab_size, (n,)) for n in (3, 7, 5)]
+    pool = make_pool(num_pages=32)
+    paged = [pool.new_cache() for _ in prompts]
+    model.prefill_batch(prompts, paged)
+    nxt = torch.tensor([4, 19, 30])
+    batched = model.decode_paged(nxt, paged)  # (3, vocab)
+
+    for i, prompt in enumerate(prompts):
+        alone = model.new_cache(len(prompt) + 1)
+        model(prompt[None], logits_to_keep=1, cache=alone)
+        single = model(nxt[i].view(1, 1), logits_to_keep=1, cache=alone)[0, -1]
+        torch.testing.assert_close(batched[i], single, atol=1e-5, rtol=1e-5)
+    assert [c.length for c in paged] == [len(p) + 1 for p in prompts]
+
+
+@torch.no_grad()
+def test_recomputing_after_preemption_gives_the_same_logits():
+    """A request preempted after some output is recomputed from prompt + output[:-1]; its next
+    logits must equal those of the uninterrupted request."""
+    model = make_model()
+    prompt = torch.randint(0, CFG.vocab_size, (1, 6))
+    steps = torch.tensor([7, 12, 3])  # tokens fed one by one, as decode would feed them
+
+    pool = make_pool(num_pages=16)
+    running = pool.new_cache()
+    model(prompt, logits_to_keep=1, cache=running)
+    for t in steps:
+        model(t.view(1, 1), logits_to_keep=1, cache=running)
+    uninterrupted = model(torch.tensor([[9]]), logits_to_keep=1, cache=running)[0, -1]
+
+    # preempted: the cache is gone; recompute everything the cache held, then feed the same token
+    running.free()
+    recomputed = pool.new_cache()
+    replay = torch.cat([prompt[0], steps])  # prompt + output so far (all of it is in the cache)
+    model(replay[None], logits_to_keep=1, cache=recomputed)
+    resumed = model(torch.tensor([[9]]), logits_to_keep=1, cache=recomputed)[0, -1]
+    torch.testing.assert_close(resumed, uninterrupted, atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_paged_decode_single_request_matches_contiguous():
+    """Diagnostic: the same check as the batched test, for one request. If this passes and the batched
+    test fails, the difference comes from batching (padding, mask or per-row slots), not the layout."""
+    model = make_model()
+    prompt = torch.randint(0, CFG.vocab_size, (1, 5))
+    pool = make_pool(num_pages=8)
+    paged = pool.new_cache()
+    model(prompt, logits_to_keep=1, cache=paged)
+    alone = model.new_cache(6)
+    model(prompt, logits_to_keep=1, cache=alone)
+    nxt = torch.tensor([4])
+    torch.testing.assert_close(model.decode_paged(nxt, [paged])[0],
+                               model(nxt.view(1, 1), logits_to_keep=1, cache=alone)[0, -1],
+                               atol=1e-5, rtol=1e-5)
