@@ -69,7 +69,8 @@ Correctness gate first. Golden references exist for both settings (`reference/go
 
 ```bash
 poetry run pytest tests/test_golden.py -v
-poetry run pytest tests/ -v
+mkdir -p results
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
 ```
 
 Benchmark, cache on and then off, on the same commit and workload:
@@ -170,7 +171,7 @@ Correctness gate, before reading any benchmark number:
 
 ```bash
 mkdir -p results
-poetry run pytest tests/ -v
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
 ```
 
 Batched run with overlap on (the default):
@@ -260,7 +261,7 @@ Correctness gate:
 
 ```bash
 mkdir -p results
-poetry run pytest tests/ -v
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
 ```
 
 Paged run (the default layout):
@@ -333,7 +334,8 @@ Same 4 GB settings as stage 6. Use the token API: the completions route re-token
 Correctness gate:
 
 ```bash
-poetry run pytest tests/ -v
+mkdir -p results
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
 ```
 
 Paged baseline on the shared-prefix workload (no cache):
