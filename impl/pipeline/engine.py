@@ -46,13 +46,14 @@ def run_engine(
     prefix_cache: bool = False,
     control_conn: Connection | None = None,
     on_ready: Callable[[], None] | None = None,
+    schedule: str = "prefill-first",
 ) -> None:
     engine = Engine(
         model, device, eos_token_ids, max_batch=max_batch, kv_budget_bytes=kv_budget_bytes,
         kv_bytes_per_token=kv_bytes_per_token, max_queue=max_queue, buffer_tokens=buffer_tokens,
         stall_timeout_s=stall_timeout_s, prefill_token_budget=prefill_token_budget, overlap=overlap,
         max_seq_len=max_seq_len, paged_kv=paged_kv, page_size=page_size,
-        optimistic_admission=optimistic_admission, prefix_cache=prefix_cache,
+        optimistic_admission=optimistic_admission, prefix_cache=prefix_cache, schedule=schedule,
     )
     ctx = zmq.Context()
     requests = ctx.socket(zmq.PULL)

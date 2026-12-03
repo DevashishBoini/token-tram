@@ -9,7 +9,11 @@ Each step() launches at most one model step, of one kind:
                 forward pass under prefill_token_budget. Requests whose prompt completes in the
                 step get their first token sampled here.
   decode step   one new token for every decoding request with a free credit.
-A step is never both. Prefill goes first whenever it has work.
+A step is never both. Which goes next is the schedule:
+  prefill-first  prefill whenever it has work. Running requests wait until every prompt is in, so
+                 the token budget bounds a step's size but not how long decoding waits.
+  alternate      after a prefill step, a decode step if any request can decode. Running requests
+                 wait for at most one prefill step between their tokens.
 
 Overlap: a step is launched on the GPU with its sampled tokens still on the device. The engine
 then reads the previous step's tokens while the GPU runs the new one. The next launch takes a
@@ -37,9 +41,9 @@ reserves each request's worst case at admission instead, and paged_kv=False keep
 buffer per request, reserved the same way.
 
 Prefix cache (prefix_cache=True, needs the paged layout and optimistic admission): full pages of
-every prompt, added after each prefill piece, and of every finished request, are kept in a radix tree
-(impl/radix_cache.py) keyed by their tokens. A new request whose sequence starts with cached tokens takes those pages and prefills
-only the rest. Cached pages no running request holds are evicted, least recently used first, when the
+every prompt, added after each prefill piece, and of every finished request, are kept in a radix
+tree (impl/radix_cache.py) keyed by their tokens. A new request whose sequence starts with cached
+tokens takes those pages and prefills only the rest. Cached pages no running request holds are evicted, least recently used first, when the
 pool needs room, before any request is preempted.
 
 Tracing: every launched step is recorded (impl/stats.py), and preemptions are counted.
@@ -69,6 +73,7 @@ logger = logging.getLogger("token_tram.engine")
 
 UNLIMITED_CREDITS = 2**62
 MAX_EARLY_ABORTS = 10_000  # aborts remembered for requests that have not arrived
+SCHEDULES = ("prefill-first", "alternate")
 
 
 def kv_bytes_per_token(model: nn.Module) -> int:
@@ -107,7 +112,10 @@ class Engine:
         page_size: int = 16,
         optimistic_admission: bool = True,
         prefix_cache: bool = False,
+        schedule: str = "prefill-first",
     ):
+        if schedule not in SCHEDULES:
+            raise ValueError(f"schedule must be one of {SCHEDULES}, got {schedule!r}")
         if prefix_cache and not (paged_kv and optimistic_admission):
             raise ValueError("the prefix cache needs the paged layout with optimistic admission")
         self.model = model
@@ -118,6 +126,8 @@ class Engine:
         self.stall_timeout_s = stall_timeout_s
         self.prefill_token_budget = prefill_token_budget
         self.overlap = overlap
+        self.schedule = schedule
+        self._prefilled_last = False  # the last step that ran the model was a prefill step
         self.max_seq_len = max_seq_len
         self.page_size = page_size
         self.pool: PagePool | None = None
@@ -208,7 +218,10 @@ class Engine:
         """Advance by one step. Returns the events produced, in order."""
         self._ran = False
         self._reap()
-        plan = self.sched.next_prefill(self.prefill_token_budget)  # also admits waiting requests
+        if self.schedule == "alternate" and self._prefilled_last and self._decode_ready():
+            plan = []  # decoding's turn: nothing is admitted either
+        else:
+            plan = self.sched.next_prefill(self.prefill_token_budget)  # also admits waiting requests
         if self.pool is not None:
             plan = self._make_pages_for(plan)
         launched = self._launch_prefill(plan) if plan else self._launch_decode(self._in_flight)
@@ -442,7 +455,7 @@ class Engine:
                 job.error = str(exc)
                 self._end(job, "error")
             return None
-        self._ran = True
+        self._ran = self._prefilled_last = True
         self.stats.record(StepKind.PREFILL, requests=len(prepared), tokens=sum(n for _, n in prepared),
                           chunked=sum(not finishes for finishes in completing),
                           running=len(self.sched.running), waiting=len(self.sched.waiting), **self._usage())
@@ -488,7 +501,7 @@ class Engine:
                 job.error = str(exc)
                 self._end(job, "error")
             return None
-        self._ran = True
+        self._ran, self._prefilled_last = True, False
         self.stats.record(StepKind.DECODE, requests=len(ready), tokens=len(ready), chunked=0,
                           running=len(self.sched.running), waiting=len(self.sched.waiting), **self._usage())
         for job in ready:  # a request can have one step in flight already: this makes it two

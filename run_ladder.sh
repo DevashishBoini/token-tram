@@ -20,6 +20,7 @@ bench() { # <name> <mode> [args...]
 }
 
 bench latency          latency
+bench core             throughput --num-prompts 32 --input-len 128 --output-len 64 --range-ratio 0.5
 bench throughput       throughput --range-ratio 0.5
 bench serve-2          serve --range-ratio 0.5 --request-rate 2
 for rate in 1 4 8; do
@@ -27,7 +28,8 @@ for rate in 1 4 8; do
 done
 bench serve-prefix     serve --dataset shared-prefix --prefix-len 384 --input-len 128 --request-rate 4
 bench serve-prefix-cold serve --dataset shared-prefix --prefix-len 384 --input-len 128 --request-rate 4 --cold
-bench serve-longprompt serve --input-len 1024 --range-ratio 0.9 --request-rate 2
+bench serve-longprompt serve --input-len 1024 --range-ratio 0.9 --request-rate 2 --prefill-token-budget 512
+bench serve-longprompt-alternate serve --input-len 1024 --range-ratio 0.9 --request-rate 2 --prefill-token-budget 512 --schedule alternate
 bench pressure         throughput --range-ratio 0.5 --kv-budget-gib 0.3
 bench serve-cancel     serve --range-ratio 0.5 --request-rate 4 --cancel-ratio 0.2
 bench coldstart        coldstart

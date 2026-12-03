@@ -62,7 +62,8 @@ def prompts():
 
 
 @pytest.mark.parametrize("overlap", [True, False])
-@pytest.mark.parametrize("layout", [{}, {"paged_kv": False}, {"prefix_cache": True}])
+@pytest.mark.parametrize("layout", [{}, {"paged_kv": False}, {"prefix_cache": True},
+                                    {"schedule": "alternate"}, {"schedule": "alternate", "prefix_cache": True}])
 def test_outputs_match_single_request_generation_under_load(model, overlap, layout):
     requests = [request(f"r{i}", p, 10) for i, p in enumerate(prompts())]
     engine = make(model, prefill_token_budget=7, overlap=overlap, **layout)  # most prompts are chunked
@@ -113,6 +114,37 @@ def test_pages_of_a_half_prefilled_prompt_serve_the_next_request(model):
     tokens = {uid: [ev.token for ev in events if ev.uid == uid and ev.kind == "token"] for uid in "ab"}
     assert engine.stats.prefix_hit_tokens == 16
     assert tokens["a"] == alone(model, first) and tokens["b"] == alone(model, second)
+
+
+@pytest.mark.parametrize("schedule, kinds", [
+    ("prefill-first", ["prefill"] * 5 + ["decode"]),
+    ("alternate", ["prefill", "decode"] * 3),
+])
+def test_schedule_decides_whether_a_long_prompt_stalls_decoding(model, schedule, kinds):
+    engine = make(model, prefill_token_budget=4, schedule=schedule)
+    engine.add_request(request("a", prompts()[0][:3], 30))
+    engine.step()
+    engine.step()  # a is decoding
+    engine.stats.reset()
+    engine.add_request(request("b", prompts()[3], 4))  # 17 tokens: five pieces
+    for _ in range(6):
+        engine.step()
+    assert [s.kind for s in engine.stats.steps] == kinds
+
+
+def test_alternate_with_scarce_pages_gives_the_same_tokens(model):
+    requests = [request(f"r{i}", p[:6], 10) for i, p in enumerate(prompts()[:3])]
+    engine = make(model, pages=7, schedule="alternate", prefill_token_budget=4)
+    tokens, finishes = run(engine, requests)
+    assert engine.pool.used_pages == 0
+    for r in requests:
+        assert finishes[r.uid].reason == "length", finishes[r.uid].error
+        assert tokens[r.uid] == alone(model, r)
+
+
+def test_unknown_schedule_is_refused(model):
+    with pytest.raises(ValueError):
+        make(model, schedule="decode-first")
 
 
 def test_a_chunk_only_step_counts_as_progress(model):

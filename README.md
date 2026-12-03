@@ -73,7 +73,10 @@ The engine runs many requests at once. Every engine step is one of two kinds, ne
 - **Prefill step:** prompt tokens from waiting or partly prefilled requests, packed into one forward pass. `--prefill-token-budget` caps the tokens per step. A longer prompt is chunked across steps, and its cache is reserved once, at the first chunk. A request joins decoding only when its whole prompt is in the cache.
 - **Decode step:** one new token for each decoding request that has client credits.
 
-Prefill goes first whenever it has work. A new arrival's prefill therefore delays the next decode step of running requests. The token budget bounds that delay.
+Which kind goes next is `--schedule`:
+
+- **`prefill-first`** (default, the original behaviour): prefill whenever it has work. A new prompt delays running requests until it is fully prefilled. The token budget bounds a step's size, not that delay.
+- **`alternate`:** after a prefill step, a decode step if any request can decode. Running requests then wait for at most one prefill step between tokens, and a long prompt takes longer to reach its first token.
 
 **Overlapped execution** (on by default, for prefill and decode alike): each step is launched on the GPU before the previous step's tokens are read. The host's reading and bookkeeping overlap with GPU compute, and a decode step takes its input tokens from the previous step's output on the device, so the host never waits just to feed the next step. A request that ends on EOS may get one extra token computed in that window; the engine drops it. Length limits are known before launch, so they cost nothing. `--no-overlap` reads each step before launching the next, which is the baseline for measuring the gain. The core is `impl/engine.py` (`add_request`, `step`, `abort`).
 

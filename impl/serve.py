@@ -10,6 +10,7 @@ import argparse
 import uvicorn
 
 from impl.config import ModelConfig
+from impl.engine import SCHEDULES
 from impl.pipeline.launch import Pipeline, setup_logging
 from impl.server import create_app
 
@@ -26,6 +27,7 @@ def main() -> None:
     parser.add_argument("--prefill-token-budget", type=int, default=1024)
     parser.add_argument("--page-size", type=int, default=16)
     parser.add_argument("--prefix-cache", action="store_true")
+    parser.add_argument("--schedule", choices=SCHEDULES, default="prefill-first")
     parser.add_argument("--buffer-tokens", type=int, default=64, help="unread tokens before a request waits")
     parser.add_argument("--stall-timeout", type=float, default=30.0)
     args = parser.parse_args()
@@ -38,7 +40,7 @@ def main() -> None:
     pipeline = Pipeline(args.model, device, cfg.eos_token_ids, args.max_queue, args.buffer_tokens,
                         args.stall_timeout, args.max_batch, int(args.kv_budget_gib * 2**30),
                         prefill_token_budget=args.prefill_token_budget, page_size=args.page_size,
-                        prefix_cache=args.prefix_cache)
+                        prefix_cache=args.prefix_cache, schedule=args.schedule)
     pipeline.start()
     try:
         uvicorn.run(create_app(pipeline.addrs, alive=pipeline.alive, model_name=args.model),

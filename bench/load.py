@@ -61,7 +61,7 @@ def run_load(args: argparse.Namespace, mode: str, prepare: Callable[[list[Reques
         if shared:
             summary["prefix_hit_percent"] = 100 * stats.get("prefix_hit_rate", 0.0)
         logger.info("%s: %.1f s, %.0f output tok/s, %d preemptions", label, duration,
-                    summary["output_throughput"], stats["preemptions"])
+                    summary["output_throughput"], stats.get("preemptions", 0))
         runs.append(summary)
         engine_stats.append(stats)
     return {

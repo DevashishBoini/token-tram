@@ -143,7 +143,8 @@ class Scheduler:
         if self.optimistic:
             # nothing it depends on has changed since it was refused: don't match its prefix again
             cached = self.prefix.cached_pages() if self.prefix else 0  # more cached: it may need less
-            seen = (id(head), self.free_pages() - pending_pages, len(self.running), cached)
+            # the job itself, not its id(): a new job could be given a departed one's id
+            seen = (head, self.free_pages() - pending_pages, len(self.running), cached)
             if seen == self._blocked:
                 return None
             self._take_prefix(head)  # lock first: what it matched must not count as evictable below

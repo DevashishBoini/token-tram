@@ -36,6 +36,8 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--prefill-token-budget", type=int, default=1024, help="prompt tokens per prefill step")
     group.add_argument("--page-size", type=int, default=16, help="token positions per KV page")
     group.add_argument("--prefix-cache", action="store_true", help="reuse cached prompt prefixes")
+    group.add_argument("--schedule", choices=["prefill-first", "alternate"], default="prefill-first",
+                       help="what goes next when prompts and running requests both have work")
     group.add_argument("--contiguous-kv", action="store_true", help="one buffer per request instead of pages")
     group.add_argument("--reserve-admission", action="store_true", help="reserve the worst case at admission")
     group.add_argument("--no-overlap", action="store_true", help="read each step before launching the next")
@@ -72,6 +74,7 @@ class TokenTram:
             page_size=args.page_size,
             optimistic_admission=not (args.reserve_admission or args.contiguous_kv),
             prefix_cache=args.prefix_cache,
+            schedule=args.schedule,
         )
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded  # mostly the KV pool allocation
