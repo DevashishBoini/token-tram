@@ -1,73 +1,141 @@
-"""Latency and throughput numbers from per-token timestamps. Pure Python, no torch.
-
-Definitions (see the benchmark plan):
-  TTFT: request sent -> first output token.
-  ITL:  gap between consecutive output tokens (pooled over all requests for mean and p95).
-  E2E:  request sent -> last output token.
-  output tok/s: total output tokens / wall time of the whole run.
-"""
+"""Numbers from request records, the validity check, and the result files. Pure Python."""
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, field
+import json
+import logging
+import platform
+import statistics
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from bench.types import RequestRecord
+
+logger = logging.getLogger("bench")
+
+PERCENTILES = (50, 90, 99)
+MIN_SAMPLES_P99 = 100  # below this, p99 is just the largest value or two
 
 
-@dataclass
-class RequestTiming:
-    prompt_len: int
-    start: float  # perf_counter when the request was sent
-    token_times: list[float] = field(default_factory=list)  # perf_counter, one per output token
-    output_tokens: int = 0  # set by finish(), once the request is done
-
-    def finish(self) -> None:
-        """Called once the request is done: freeze values that readers need."""
-        self.output_tokens = len(self.token_times)
-
-    @property
-    def ttft(self) -> float:
-        return self.token_times[0] - self.start
-
-    @property
-    def e2e(self) -> float:
-        return self.token_times[-1] - self.start
-
-    @property
-    def itl(self) -> list[float]:
-        return [b - a for a, b in zip(self.token_times, self.token_times[1:])]
+class InvalidRun(RuntimeError):
+    """The engine did not produce what was asked for, so its timings mean nothing."""
 
 
 def percentile(values: list[float], p: float) -> float:
-    """Nearest-rank percentile, 0 < p <= 100."""
-    if not values:
-        raise ValueError("percentile of an empty list")
+    """Linear interpolation between the closest ranks."""
     ordered = sorted(values)
-    rank = max(1, math.ceil(p / 100 * len(ordered)))
-    return ordered[rank - 1]
+    k = (len(ordered) - 1) * p / 100
+    low = int(k)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (k - low)
 
 
-def summarize(timings: list[RequestTiming], wall_time: float) -> dict:
-    """Aggregate one benchmark configuration. wall_time is in seconds."""
-    if not timings:
-        raise ValueError("no requests to summarize")
-    ttfts = [t.ttft for t in timings]
-    e2es = [t.e2e for t in timings]
-    itls = [gap for t in timings for gap in t.itl]
-    output_tokens = sum(t.output_tokens for t in timings)
+def distribution_ms(values: list[float]) -> dict | None:
+    if not values:
+        return None
+    ms = [v * 1000 for v in values]
+    out = {"n": len(ms), "mean": statistics.fmean(ms)}
+    for p in PERCENTILES:
+        out[f"p{p}"] = None if p == 99 and len(ms) < MIN_SAMPLES_P99 else percentile(ms, p)
+    return out
 
+
+def verify(records: list[RequestRecord]) -> None:
+    """Every request must have produced exactly its output length, unless its client left."""
+    bad = [r for r in records if not r.cancelled and (r.finished != "length" or r.output_len != r.max_tokens)]
+    if bad:
+        first = bad[0]
+        raise InvalidRun(f"{len(bad)} of {len(records)} requests are wrong; first: request {first.req_id} "
+                         f"finished {first.finished or 'never'!r} with {first.output_len} of "
+                         f"{first.max_tokens} tokens {first.error}")
+
+
+def summarize(records: list[RequestRecord], duration: float,
+              slos_ms: dict[str, float] | None = None) -> dict:
+    complete = [r for r in records if not r.cancelled]
+    timed = [r for r in records if r.token_times]
+    input_tokens = sum(r.prompt_len for r in records)
+    output_tokens = sum(r.output_len for r in records)
     summary = {
-        "requests": len(timings),
+        "completed": len(complete),
+        "cancelled": len(records) - len(complete),
+        "wasted_tokens": sum(r.wasted for r in records),
+        "duration_s": duration,
         "output_tokens": output_tokens,
-        "wall_time_s": wall_time,
-        "output_tok_per_s": output_tokens / wall_time,
-        "request_per_s": len(timings) / wall_time,
-        "ttft_p50_s": percentile(ttfts, 50),
-        "ttft_p95_s": percentile(ttfts, 95),
-        "e2e_p50_s": percentile(e2es, 50),
-        "e2e_p95_s": percentile(e2es, 95),
-        "e2e_p99_s": percentile(e2es, 99),
+        "request_throughput": len(complete) / duration,
+        "output_throughput": output_tokens / duration,
+        "total_token_throughput": (input_tokens + output_tokens) / duration,
+        "ttft_ms": distribution_ms([r.ttft for r in timed]),
+        "tpot_ms": distribution_ms([r.tpot for r in complete if r.tpot is not None]),
+        "itl_ms": distribution_ms([gap for r in timed for gap in r.itls]),
+        "e2el_ms": distribution_ms([r.e2el for r in complete]),
     }
-    if itls:  # a 1-token output has no gaps
-        summary["itl_mean_s"] = sum(itls) / len(itls)
-        summary["itl_p95_s"] = percentile(itls, 95)
+    if slos_ms:
+        def good(r: RequestRecord) -> bool:
+            measured = {"ttft": r.ttft, "tpot": r.tpot or 0.0, "e2el": r.e2el}
+            return all(measured[name] * 1000 <= limit for name, limit in slos_ms.items())
+
+        summary["goodput"] = sum(good(r) for r in complete) / duration
     return summary
+
+
+def median_of(runs: list[dict]) -> dict:
+    """Median of each number over repeated runs, keeping the nesting."""
+    out = {}
+    for key, first in runs[0].items():
+        values = [run[key] for run in runs]
+        if isinstance(first, dict):
+            out[key] = median_of(values)
+        elif isinstance(first, (int, float)) and all(v is not None for v in values):
+            out[key] = statistics.median(values)
+        else:
+            out[key] = first
+    return out
+
+
+def _output(command: list[str]) -> str | None:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def gpu_state() -> str | None:
+    """Name, memory in use, temperature, clock and power: a throttled or shared GPU shows here."""
+    return _output(["nvidia-smi", "--query-gpu=name,memory.used,temperature.gpu,clocks.sm,power.draw",
+                    "--format=csv,noheader"])
+
+
+def environment() -> dict:
+    env = {
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "commit": _output(["git", "rev-parse", "--short", "HEAD"]) or "unknown",
+        "dirty": bool(_output(["git", "status", "--porcelain", "--untracked-files=no"])),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+    }
+    if "torch" in sys.modules:
+        env["torch"] = sys.modules["torch"].__version__
+    return env
+
+
+def save_json(path: Path, result: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(result, indent=2))
+    tmp.replace(path)  # never leaves half a file
+    logger.info("wrote %s", path)
+
+
+def format_summary(summary: dict) -> str:
+    lines = []
+    for key, value in summary.items():
+        if isinstance(value, dict):
+            parts = "  ".join(f"{k} {v:.1f}" if isinstance(v, float) else f"{k} {v if v is not None else '-'}"
+                              for k, v in value.items())
+            lines.append(f"  {key:<24}{parts}")
+        else:
+            lines.append(f"  {key:<24}{value:.2f}" if isinstance(value, float) else f"  {key:<24}{value}")
+    return "\n".join(lines)
