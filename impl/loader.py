@@ -18,22 +18,27 @@ def load_model(
 ) -> torch.nn.Module:
     path = Path(path)
     config = ModelConfig.from_pretrained(path)
-    model = build_model(config)
-
-    state: dict[str, torch.Tensor] = {}
     shards = sorted(path.glob("*.safetensors"))
     if not shards:
         raise FileNotFoundError(f"no .safetensors files in {path}")
-    for shard in shards:
-        state.update(load_file(shard))
+    # On the meta device the model gets shapes but no memory: random initial weights would only be
+    # overwritten, after costing time and a float32 copy of the whole model.
+    with torch.device("meta"):
+        model = build_model(config)
 
-    # load_state_dict copies into our parameters, so bf16 checkpoints load into fp32 fine.
-    missing, unexpected = model.load_state_dict(state, strict=False)
+    state: dict[str, torch.Tensor] = {}
+    for shard in shards:
+        state.update(load_file(shard, device=str(device)))
+
+    # assign=True makes the loaded tensors the parameters, instead of copying into them
+    missing, unexpected = model.load_state_dict(state, strict=False, assign=True)
     if unexpected:
         raise ValueError(f"checkpoint has keys the model does not use: {unexpected[:5]}")
     # With tied embeddings the checkpoint has no lm_head.weight, and that is expected.
     expected_missing = {"lm_head.weight"} if config.tie_word_embeddings else set()
     if set(missing) - expected_missing:
         raise ValueError(f"checkpoint is missing keys: {sorted(set(missing) - expected_missing)[:5]}")
+    if config.tie_word_embeddings:  # assigning replaced the embedding's tensor: tie them again
+        model.lm_head.weight = model.model.embed_tokens.weight
 
     return model.to(device=device, dtype=dtype).eval()

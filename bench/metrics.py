@@ -135,7 +135,7 @@ def format_summary(summary: dict) -> str:
         if isinstance(value, dict):
             parts = "  ".join(f"{k} {v:.1f}" if isinstance(v, float) else f"{k} {v if v is not None else '-'}"
                               for k, v in value.items())
-            lines.append(f"  {key:<24}{parts}")
+            lines.append(f"  {key:<28}{parts}")
         else:
-            lines.append(f"  {key:<24}{value:.2f}" if isinstance(value, float) else f"  {key:<24}{value}")
+            lines.append(f"  {key:<28}{value:.2f}" if isinstance(value, float) else f"  {key:<28}{value}")
     return "\n".join(lines)
