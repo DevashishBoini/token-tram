@@ -37,8 +37,8 @@ reserves each request's worst case at admission instead, and paged_kv=False keep
 buffer per request, reserved the same way.
 
 Prefix cache (prefix_cache=True, needs the paged layout and optimistic admission): full pages of
-every prompt, and of every finished request, are kept in a radix tree (impl/radix_cache.py) keyed by
-their tokens. A new request whose sequence starts with cached tokens takes those pages and prefills
+every prompt, added after each prefill piece, and of every finished request, are kept in a radix tree
+(impl/radix_cache.py) keyed by their tokens. A new request whose sequence starts with cached tokens takes those pages and prefills
 only the rest. Cached pages no running request holds are evicted, least recently used first, when the
 pool needs room, before any request is preempted.
 
@@ -450,8 +450,9 @@ class Engine:
             job.prefilled += n
             if finishes and job.replay is not None:
                 job.replay = None  # recomputed after a preemption: the next input is already known (job.last)
-            if finishes:
-                self.sched.publish(job)  # its prompt's full pages can serve the next request
+            # after every piece, not only the last: while a long prompt is still being chunked, its
+            # pages so far can already serve other requests
+            self.sched.publish(job)
         if not done:
             return None  # only intermediate chunks, or recomputation: nothing to read
         for job in done:

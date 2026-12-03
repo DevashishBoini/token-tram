@@ -30,7 +30,8 @@ pages, and only the rest is prefilled. The request locks what it matched for as 
 those pages cannot be evicted under it. At least one token is always left to prefill, because the
 step that finishes the prompt produces the logits of the first output token. Pages in the tree that no
 request holds count as free for admission: the engine evicts them when the pool needs the room.
-Full pages are given to the tree when a prompt is prefilled and again when the request ends.
+Full pages are given to the tree after every prefill piece, and again when the request ends. Output
+produced while a request runs is not shared until it ends.
 """
 
 from __future__ import annotations
@@ -141,7 +142,8 @@ class Scheduler:
         head = self.waiting[0]
         if self.optimistic:
             # nothing it depends on has changed since it was refused: don't match its prefix again
-            seen = (id(head), self.free_pages() - pending_pages, len(self.running))
+            cached = self.prefix.cached_pages() if self.prefix else 0  # more cached: it may need less
+            seen = (id(head), self.free_pages() - pending_pages, len(self.running), cached)
             if seen == self._blocked:
                 return None
             self._take_prefix(head)  # lock first: what it matched must not count as evictable below

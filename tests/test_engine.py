@@ -97,6 +97,24 @@ def test_prefix_hit_followed_by_a_second_prefill_chunk(model):
     assert engine.stats.prefix_prompt_tokens == len(second.input_ids)  # counted once, not per chunk
 
 
+def test_pages_of_a_half_prefilled_prompt_serve_the_next_request(model):
+    """A long prompt is published chunk by chunk: a request arriving before its last chunk reuses the
+    chunks already computed."""
+    long = (prompts()[3] + prompts()[1])[:22]
+    first, second = request("a", long, 4), request("b", long[:20] + [1, 2, 3], 4)
+    engine = make(model, prefill_token_budget=8, prefix_cache=True)
+    engine.add_request(first)
+    events = engine.step() + engine.step()  # 16 of a's 22 tokens are in; a is still prefilling
+    engine.add_request(second)  # admitted beside a's last chunk, which leaves room in the budget
+    for _ in range(100):
+        if not engine.has_unfinished():
+            break
+        events += engine.step()
+    tokens = {uid: [ev.token for ev in events if ev.uid == uid and ev.kind == "token"] for uid in "ab"}
+    assert engine.stats.prefix_hit_tokens == 16
+    assert tokens["a"] == alone(model, first) and tokens["b"] == alone(model, second)
+
+
 def test_a_chunk_only_step_counts_as_progress(model):
     engine = make(model, prefill_token_budget=4)
     engine.add_request(request("a", prompts()[1], 2))
