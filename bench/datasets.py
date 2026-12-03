@@ -29,11 +29,14 @@ def random_dataset(num_requests: int, input_len: int, output_len: int, range_rat
 
 
 def shared_prefix_dataset(num_requests: int, prefix_len: int, input_len: int, output_len: int,
-                          range_ratio: float, seed: int, vocab_size: int) -> list[Request]:
-    """Every prompt starts with the same prefix_len tokens (a system prompt, say)."""
+                          range_ratio: float, seed: int, vocab_size: int,
+                          suffix_seed: int | None = None) -> list[Request]:
+    """Every prompt starts with the same prefix_len tokens (a system prompt, say), chosen by seed,
+    followed by its own suffix, chosen by suffix_seed (seed + 1 if not given)."""
     rng = random.Random(seed)
     prefix = [rng.randrange(vocab_size - SPECIAL_IDS) for _ in range(prefix_len)]
-    rest = random_dataset(num_requests, input_len, output_len, range_ratio, seed + 1, vocab_size)
+    rest = random_dataset(num_requests, input_len, output_len, range_ratio,
+                          seed + 1 if suffix_seed is None else suffix_seed, vocab_size)
     return [replace(r, prompt_ids=prefix + r.prompt_ids) for r in rest]
 
 
@@ -63,9 +66,21 @@ def add_args(parser: argparse.ArgumentParser, num_prompts: int, input_len: int, 
     group.add_argument("--prefix-len", type=int, default=384, help="shared-prefix only")
 
 
-def from_args(args: argparse.Namespace, vocab_size: int, seed: int, count: int | None = None) -> list[Request]:
-    count = args.num_prompts if count is None else count
+def from_args(args: argparse.Namespace, vocab_size: int, seed: int) -> list[Request]:
+    """The measured requests."""
+    if args.dataset == "shared-prefix":
+        return shared_prefix_dataset(args.num_prompts, args.prefix_len, args.input_len, args.output_len,
+                                     args.range_ratio, seed, vocab_size)
+    return random_dataset(args.num_prompts, args.input_len, args.output_len, args.range_ratio,
+                          seed, vocab_size)
+
+
+def warmup_from_args(args: argparse.Namespace, vocab_size: int, seed: int, count: int) -> list[Request]:
+    """Requests to run before measuring. None repeats a measured prompt. With a shared prefix they
+    carry the measured prefix and their own suffixes, so they can fill a prefix cache with exactly
+    what the measured requests have in common."""
+    own = seed + 1000
     if args.dataset == "shared-prefix":
         return shared_prefix_dataset(count, args.prefix_len, args.input_len, args.output_len,
-                                     args.range_ratio, seed, vocab_size)
-    return random_dataset(count, args.input_len, args.output_len, args.range_ratio, seed, vocab_size)
+                                     args.range_ratio, seed, vocab_size, suffix_seed=own)
+    return random_dataset(count, args.input_len, args.output_len, args.range_ratio, own, vocab_size)

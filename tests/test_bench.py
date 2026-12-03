@@ -1,11 +1,12 @@
 """The benchmark harness: numbers, workloads, the load loop and the report. No model needed."""
 
+import argparse
 import json
 import random
 
 import pytest
 
-from bench import datasets, metrics, report
+from bench import datasets, load, metrics, report
 from bench.driver import arrival_times, drive
 from bench.types import Request, RequestRecord, TokenEvent
 
@@ -45,6 +46,40 @@ def test_workloads_are_seeded_and_hashed():
     assert datasets.workload_hash(a) != datasets.workload_hash(other)
     shared = datasets.shared_prefix_dataset(4, 16, 8, 4, 0.0, seed=1, vocab_size=5000)
     assert len({tuple(r.prompt_ids[:16]) for r in shared}) == 1
+
+
+def shared_args(**overrides):
+    values = dict(dataset="shared-prefix", num_prompts=6, prefix_len=32, input_len=8, output_len=3,
+                  range_ratio=0.0, seed=0, cold=False, num_warmups=2, repeats=1, label="t", model="m")
+    return argparse.Namespace(**{**values, **overrides})
+
+
+def test_warmup_shares_the_measured_prefix_but_no_suffix():
+    args = shared_args()
+    measured = datasets.from_args(args, 5000, seed=0)
+    warmup = datasets.warmup_from_args(args, 5000, seed=0, count=2)
+    assert {tuple(r.prompt_ids[:32]) for r in warmup} == {tuple(measured[0].prompt_ids[:32])}
+    assert not {tuple(r.prompt_ids[32:]) for r in warmup} & {tuple(r.prompt_ids[32:]) for r in measured}
+
+
+@pytest.mark.parametrize("cold, kept, suffix", [(False, True, "-warm"), (True, False, "-cold")])
+def test_warm_runs_keep_the_cache_and_cold_runs_empty_it(monkeypatch, cold, kept, suffix):
+    class Recording(FakeEngine):
+        vocab_size, load_s, init_s = 5000, 0.0, 0.0
+        resets: list = []
+
+        def reset(self, keep_cache=False):
+            self.resets.append(keep_cache)
+
+        def stats(self):
+            return {"preemptions": 0, "prefix_hit_rate": 0.5}
+
+    Recording.resets = []
+    monkeypatch.setattr(load.engine, "from_args", lambda args: Recording())
+    monkeypatch.setattr(load.metrics, "gpu_state", lambda: None)
+    result = load.run_load(shared_args(cold=cold), "throughput", lambda requests: requests, {})
+    assert Recording.resets == [False, kept]  # empty before warmup; then kept or emptied
+    assert result["workload"].endswith(suffix) and result["summary"]["prefix_hit_percent"] == 50.0
 
 
 def test_arrivals_average_the_rate():

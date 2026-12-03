@@ -15,9 +15,11 @@ from pathlib import Path
 COLUMNS = {
     "serve": [("TTFT p50", "ttft_ms.p50", False), ("TTFT p99", "ttft_ms.p99", False),
               ("TPOT p50", "tpot_ms.p50", False), ("ITL p99", "itl_ms.p99", False),
-              ("E2E p50", "e2el_ms.p50", False), ("out tok/s", "output_throughput", True)],
+              ("E2E p50", "e2el_ms.p50", False), ("out tok/s", "output_throughput", True),
+              ("prefix hit %", "prefix_hit_percent", True)],
     "throughput": [("req/s", "request_throughput", True), ("out tok/s", "output_throughput", True),
-                   ("total tok/s", "total_token_throughput", True), ("E2E p50", "e2el_ms.p50", False)],
+                   ("total tok/s", "total_token_throughput", True), ("E2E p50", "e2el_ms.p50", False),
+                   ("prefix hit %", "prefix_hit_percent", True)],
     "latency": [("prefill p50", "prefill_ms.p50", False), ("decode step p50", "decode_step_ms.p50", False),
                 ("batch p50", "batch_ms.p50", False)],
     "coldstart": [("to ready", "process_start_to_ready_ms.p50", False),

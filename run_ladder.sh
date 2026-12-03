@@ -26,6 +26,7 @@ for rate in 1 4 8; do
     bench "serve-$rate" serve --range-ratio 0.5 --request-rate "$rate"
 done
 bench serve-prefix     serve --dataset shared-prefix --prefix-len 384 --input-len 128 --request-rate 4
+bench serve-prefix-cold serve --dataset shared-prefix --prefix-len 384 --input-len 128 --request-rate 4 --cold
 bench serve-longprompt serve --input-len 1024 --range-ratio 0.9 --request-rate 2
 bench pressure         throughput --range-ratio 0.5 --kv-budget-gib 0.3
 bench serve-cancel     serve --range-ratio 0.5 --request-rate 4 --cancel-ratio 0.2

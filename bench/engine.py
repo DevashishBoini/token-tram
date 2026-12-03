@@ -20,8 +20,9 @@ class Engine(Protocol):
 
     def has_unfinished(self) -> bool: ...
 
-    def reset(self) -> None:
-        """Between runs: empty caches and statistics. Only valid with nothing unfinished."""
+    def reset(self, keep_cache: bool = False) -> None:
+        """Between runs: clear statistics, and the prefix cache unless keep_cache. Only valid with
+        nothing unfinished."""
 
     def stats(self) -> dict: ...
 
@@ -109,9 +110,10 @@ class TokenTram:
     def has_unfinished(self) -> bool:
         return self.core.has_unfinished()
 
-    def reset(self) -> None:
+    def reset(self, keep_cache: bool = False) -> None:
         assert not self.has_unfinished(), "reset only between runs"
-        self.core.clear_prefix()
+        if not keep_cache:
+            self.core.clear_prefix()
         self.core.stats.reset()
         self._uids.clear()
         if self.cuda:

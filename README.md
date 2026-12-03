@@ -59,6 +59,7 @@ poetry run python -m bench report                         # results/RESULTS.md a
 ```
 
 - **Variations are flags:** `--dataset shared-prefix`, `--input-len`, `--cancel-ratio`, `--kv-budget-gib`, and the engine flags (`--help` lists them).
+- **Shared prefix, warm or cold:** by default the warmup requests carry the measured prefix with their own suffixes, and the cache is kept for the measured run. `--cold` empties it first, so the measured requests have to fill it. The two never share a table in the report.
 - **Metrics:** TTFT (planned arrival to first token), TPOT, inter-token latency, end-to-end latency, throughput, goodput (`--goodput ttft:500 tpot:50`). p99 is left empty below 100 samples.
 - **A run with wrong results is rejected:** every request must produce exactly its output length (EOS is ignored), and no KV page may stay held afterwards.
 - **Repeats:** `serve` and `throughput` run three times and report the median, after separate warmup requests.
