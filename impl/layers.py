@@ -6,6 +6,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from impl.kv_cache import KVCache
+
 ACTIVATIONS = {"silu": F.silu, "gelu": F.gelu}
 
 
@@ -53,7 +55,8 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 
 class Attention(nn.Module):
-    """Causal grouped-query self-attention over the whole input."""
+    """Causal grouped-query self-attention. With a KV cache, the input is only the tokens not yet
+    cached: the whole prompt first, then one token at a time."""
 
     def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, head_dim: int,
                  rms_norm_eps: float, qk_norm: bool = False):
@@ -70,8 +73,9 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(head_dim, rms_norm_eps) if qk_norm else None
         self.k_norm = RMSNorm(head_dim, rms_norm_eps) if qk_norm else None
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """x: (batch, seq, hidden). cos/sin cover the seq positions."""
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                cache: KVCache | None = None, layer_idx: int = 0) -> torch.Tensor:
+        """x: (batch, seq, hidden). cos/sin cover its positions, which start at cache.length."""
         b, s, _ = x.shape
         q = self.q_proj(x).view(b, s, self.num_heads, self.head_dim)
         k = self.k_proj(x).view(b, s, self.num_kv_heads, self.head_dim)
@@ -80,8 +84,15 @@ class Attention(nn.Module):
             q, k = self.q_norm(q), self.k_norm(k)
         q, k, v = (t.transpose(1, 2) for t in (q, k, v))  # (b, heads, s, head_dim)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        offset = 0
+        if cache is not None:
+            offset = cache.length
+            if offset and s != 1:
+                raise ValueError("after the prompt, the cache takes one token at a time")
+            k, v = cache.update(layer_idx, k, v)  # everything cached, this input included
+        # a first input is masked causally; a single later token is last, so it may see every key.
         # enable_gqa: the kernel shares each KV head among its query heads, with no expanded copy
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=offset == 0, enable_gqa=True)
         return self.o_proj(out.transpose(1, 2).reshape(b, s, self.num_heads * self.head_dim))
 
 

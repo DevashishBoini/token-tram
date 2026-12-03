@@ -1,0 +1,117 @@
+{
+  "label": "stage-01-kv-cache",
+  "name": "ladder-throughput",
+  "mode": "throughput",
+  "workload": "de0d6a01cd95",
+  "summary": {
+    "completed": 64,
+    "cancelled": 0,
+    "wasted_tokens": 0,
+    "duration_s": 334.5330182040343,
+    "output_tokens": 7963,
+    "request_throughput": 0.19131145960894627,
+    "output_throughput": 23.80333051353186,
+    "total_token_throughput": 71.71190493779096,
+    "ttft_ms": {
+      "n": 64,
+      "mean": 160659.41603446027,
+      "p50": 162786.55331002665,
+      "p90": 285864.39700543415,
+      "p99": null
+    },
+    "tpot_ms": {
+      "n": 64,
+      "mean": 41.57768992909934,
+      "p50": 39.3789717369156,
+      "p90": 47.491409259835905,
+      "p99": null
+    },
+    "itl_ms": {
+      "n": 7899,
+      "mean": 41.875612492982775,
+      "p50": 37.78945596423,
+      "p90": 41.03427780792117,
+      "p99": 131.93231216050086
+    },
+    "e2el_ms": {
+      "n": 64,
+      "mean": 165827.7826451176,
+      "p50": 166397.91969151702,
+      "p90": 291337.24794754526,
+      "p99": null
+    }
+  },
+  "engine": {
+    "peak_memory_bytes": 1294999040
+  },
+  "runs": [
+    {
+      "completed": 64,
+      "cancelled": 0,
+      "wasted_tokens": 0,
+      "duration_s": 334.5330182040343,
+      "output_tokens": 7963,
+      "request_throughput": 0.19131145960894627,
+      "output_throughput": 23.80333051353186,
+      "total_token_throughput": 71.71190493779096,
+      "ttft_ms": {
+        "n": 64,
+        "mean": 160659.41603446027,
+        "p50": 162786.55331002665,
+        "p90": 285864.39700543415,
+        "p99": null
+      },
+      "tpot_ms": {
+        "n": 64,
+        "mean": 41.57768992909934,
+        "p50": 39.3789717369156,
+        "p90": 47.491409259835905,
+        "p99": null
+      },
+      "itl_ms": {
+        "n": 7899,
+        "mean": 41.875612492982775,
+        "p50": 37.78945596423,
+        "p90": 41.03427780792117,
+        "p99": 131.93231216050086
+      },
+      "e2el_ms": {
+        "n": 64,
+        "mean": 165827.7826451176,
+        "p50": 166397.91969151702,
+        "p90": 291337.24794754526,
+        "p99": null
+      }
+    }
+  ],
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 3050 Laptop GPU, 1527 MiB, 57, 210 MHz, 7.03 W",
+    "after": "NVIDIA GeForce RTX 3050 Laptop GPU, 1615 MiB, 58, 1365 MHz, 17.81 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-05T13:07:18+00:00",
+    "commit": "928a39a",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "torch": "2.14.1+cu130"
+  },
+  "config": {
+    "mode": "throughput",
+    "out": "results",
+    "label": "stage-01-kv-cache",
+    "name": "ladder-throughput",
+    "seed": 0,
+    "dataset": "random",
+    "num_prompts": 64,
+    "input_len": 256,
+    "output_len": 128,
+    "range_ratio": 0.5,
+    "prefix_len": 384,
+    "repeats": 1,
+    "num_warmups": 4,
+    "cold": false,
+    "model": "weights/Qwen3-0.6B",
+    "device": null
+  }
+}

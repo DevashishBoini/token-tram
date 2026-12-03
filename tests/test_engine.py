@@ -87,6 +87,14 @@ def test_bad_requests_are_refused_without_disturbing_others(model, bad):
     assert tokens(events, "good") == reference(model, good)
 
 
+def test_a_request_reserves_cache_for_its_longest_sequence(model):
+    engine = Engine(model, "cpu")
+    engine.add_request(Request("a", prompts()[0], 8))
+    engine.step()
+    assert engine._running.cache.max_len == len(prompts()[0]) + 8
+    assert engine._running.cache.length == len(prompts()[0])
+
+
 @pytest.mark.parametrize("uid", ["a", "b"])  # the running request, and a waiting one
 def test_abort_finishes_a_request_once(model, uid):
     engine = Engine(model, "cpu")

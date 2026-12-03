@@ -1,0 +1,58 @@
+{
+  "label": "stage-01-kv-cache",
+  "name": "ctx-512",
+  "mode": "latency",
+  "workload": "d2215701253f",
+  "summary": {
+    "prefill_ms": {
+      "n": 5,
+      "mean": 77.10812281584367,
+      "p50": 73.27500602696091,
+      "p90": 85.6497812201269,
+      "p99": null
+    },
+    "decode_step_ms": {
+      "n": 315,
+      "mean": 43.76155529189707,
+      "p50": 36.6768529638648,
+      "p90": 38.7382818153128,
+      "p99": 175.48118956154215
+    },
+    "batch_ms": {
+      "n": 5,
+      "mean": 2834.0917131863534,
+      "p50": 2543.44364796998,
+      "p90": 3562.4319729744457,
+      "p99": null
+    }
+  },
+  "engine": {
+    "peak_memory_bytes": 1302775808
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 3050 Laptop GPU, 1527 MiB, 53, 210 MHz, 6.90 W",
+    "after": "NVIDIA GeForce RTX 3050 Laptop GPU, 1559 MiB, 61, 1695 MHz, 24.10 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-05T12:28:13+00:00",
+    "commit": "928a39a",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "torch": "2.14.1+cu130"
+  },
+  "config": {
+    "mode": "latency",
+    "out": "results",
+    "label": "stage-01-kv-cache",
+    "name": "ctx-512",
+    "seed": 0,
+    "batch_size": 1,
+    "input_len": 512,
+    "output_len": 64,
+    "iterations": 5,
+    "num_warmups": 1,
+    "model": "weights/Qwen3-0.6B",
+    "device": null
+  }
+}
