@@ -1,30 +1,21 @@
-"""Greedy outputs must match the reference file for their setting, token for token.
+"""Greedy outputs of the engine must match Hugging Face run on this machine, token for token.
+Needs the weights."""
 
-reference/golden_nocache.json is compared with use_cache=False (stage 1 path).
-reference/golden_cache.json is compared with use_cache=True (stage 4 path).
-"""
-
-import json
 from pathlib import Path
 
 import pytest
 import torch
 
-from impl.config import ModelConfig
-from impl.generate import greedy_generate
+from impl.engine import Engine, Request
 from impl.loader import load_model
+from reference import hf_reference
 
 MODEL_DIR = Path("weights/Qwen3-0.6B")
-MAX_NEW_TOKENS = 128  # same limit as reference/make_golden.py
+MAX_NEW_TOKENS = 128
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-GOLDEN_FILES = {
-    False: Path("reference/golden_nocache.json"),
-    True: Path("reference/golden_cache.json"),
-}
 
 pytestmark = pytest.mark.skipif(
-    not (MODEL_DIR / "model.safetensors").exists(), reason="model not downloaded"
-)
+    not (MODEL_DIR / "model.safetensors").exists(), reason="model not downloaded")
 
 
 @pytest.fixture(scope="module")
@@ -32,19 +23,16 @@ def model():
     return load_model(MODEL_DIR, device=DEVICE)
 
 
-CASES = [
-    pytest.param(use_cache, case, id=f"{'cache' if use_cache else 'nocache'}-{case['prompt'][:30]}")
-    for use_cache, path in GOLDEN_FILES.items()
-    for case in json.loads(path.read_text())
-]
+@pytest.fixture(scope="module")
+def expected():
+    return hf_reference.greedy_outputs(DEVICE, MAX_NEW_TOKENS, use_cache=False)
 
 
-@pytest.mark.parametrize("use_cache, case", CASES)
-def test_greedy_matches_golden(model, use_cache, case):
-    config = ModelConfig.from_pretrained(MODEL_DIR)
-    ids = torch.tensor([case["input_ids"]], device=DEVICE)
-    out = greedy_generate(
-        model, ids, MAX_NEW_TOKENS,
-        eos_token_ids=config.eos_token_ids, use_cache=use_cache,
-    )
-    assert out == case["output_ids"]
+@pytest.mark.parametrize("prompt", hf_reference.PROMPTS, ids=[p[:30] for p in hf_reference.PROMPTS])
+def test_greedy_matches_hugging_face(model, expected, prompt):
+    engine = Engine(model, DEVICE, model.config.eos_token_ids)
+    engine.add_request(Request("g", hf_reference.prompt_ids(prompt), MAX_NEW_TOKENS))
+    out = []
+    while engine.has_unfinished():
+        out += [e.token for e in engine.step() if e.kind == "token"]
+    assert out == expected[prompt]

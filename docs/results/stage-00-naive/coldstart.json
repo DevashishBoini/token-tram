@@ -1,0 +1,63 @@
+{
+  "label": "stage-00-naive",
+  "name": "coldstart",
+  "mode": "coldstart",
+  "workload": "128-16-0",
+  "summary": {
+    "weights_load_ms": {
+      "n": 5,
+      "mean": 15709.10959560424,
+      "p50": 16134.578718047123,
+      "p90": 16480.94802018022,
+      "p99": null
+    },
+    "engine_init_ms": {
+      "n": 5,
+      "mean": 1.0053231962956488,
+      "p50": 1.0110860457643867,
+      "p90": 1.1420537834055722,
+      "p99": null
+    },
+    "first_request_ttft_ms": {
+      "n": 5,
+      "mean": 3150.6331862066872,
+      "p50": 2992.9495970136486,
+      "p90": 3515.182836621534,
+      "p99": null
+    },
+    "second_request_ttft_ms": {
+      "n": 5,
+      "mean": 37.01873900135979,
+      "p50": 35.9112560399808,
+      "p90": 39.97914439532906,
+      "p99": null
+    },
+    "process_start_to_ready_ms": {
+      "n": 5,
+      "mean": 20774.98540878296,
+      "p50": 21379.91499900818,
+      "p90": 21529.28137779236,
+      "p99": null
+    }
+  },
+  "environment": {
+    "timestamp": "2026-12-05T12:47:12+00:00",
+    "commit": "b8f7c87",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43"
+  },
+  "config": {
+    "mode": "coldstart",
+    "out": "results",
+    "label": "stage-00-naive",
+    "name": "coldstart",
+    "seed": 0,
+    "iterations": 5,
+    "input_len": 128,
+    "output_len": 16,
+    "child": false,
+    "model": "weights/Qwen3-0.6B",
+    "device": null
+  }
+}

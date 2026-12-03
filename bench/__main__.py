@@ -1,4 +1,4 @@
-"""python -m bench {serve,throughput,latency,coldstart,report} --help
+"""python -m bench {serve,throughput,latency,coldstart,roofline,report} --help
 
 Each run writes <out>/<label>/<name>.json and a .log beside it. `report` turns them into RESULTS.md.
 """
@@ -9,9 +9,10 @@ import argparse
 import logging
 from pathlib import Path
 
-from bench import coldstart, latency, metrics, report, serve, throughput
+from bench import coldstart, latency, metrics, report, roofline, serve, throughput
 
-MODES = {"serve": serve, "throughput": throughput, "latency": latency, "coldstart": coldstart}
+MODES = {"serve": serve, "throughput": throughput, "latency": latency, "coldstart": coldstart,
+         "roofline": roofline}
 
 
 def main() -> None:

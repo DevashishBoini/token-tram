@@ -17,6 +17,7 @@ logger = logging.getLogger("bench")
 
 PERCENTILES = (50, 90, 99)
 MIN_SAMPLES_P99 = 100  # below this, p99 is just the largest value or two
+SATURATED_BELOW_PERCENT = 90  # a serving run that keeps up with less of the offered rate than this
 
 
 class InvalidRun(RuntimeError):
@@ -72,6 +73,9 @@ def summarize(records: list[RequestRecord], duration: float,
         "itl_ms": distribution_ms([gap for r in timed for gap in r.itls]),
         "e2el_ms": distribution_ms([r.e2el for r in complete]),
     }
+    last_arrival = max(r.arrival_time for r in records)
+    if last_arrival > 0:  # requests arrived over time: the share of that rate the engine kept up with
+        summary["rate_kept_percent"] = 100 * last_arrival / duration
     if slos_ms:
         def good(r: RequestRecord) -> bool:
             measured = {"ttft": r.ttft, "tpot": r.tpot or 0.0, "e2el": r.e2el}
@@ -132,10 +136,12 @@ def save_json(path: Path, result: dict) -> None:
 def format_summary(summary: dict) -> str:
     lines = []
     for key, value in summary.items():
-        if isinstance(value, dict):
+        if isinstance(value, list):
+            lines.append(f"  {key:<28}{len(value)} entries, see the JSON")
+        elif isinstance(value, dict):
             parts = "  ".join(f"{k} {v:.1f}" if isinstance(v, float) else f"{k} {v if v is not None else '-'}"
                               for k, v in value.items())
-            lines.append(f"  {key:<24}{parts}")
+            lines.append(f"  {key:<28}{parts}")
         else:
-            lines.append(f"  {key:<24}{value:.2f}" if isinstance(value, float) else f"  {key:<24}{value}")
+            lines.append(f"  {key:<28}{value:.2f}" if isinstance(value, float) else f"  {key:<28}{value}")
     return "\n".join(lines)

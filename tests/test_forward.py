@@ -6,9 +6,9 @@ import pytest
 import torch
 
 from impl.loader import load_model
+from reference import hf_reference
 
 MODEL_DIR = Path("weights/Qwen3-0.6B")
-GOLDEN = Path("reference/golden_nocache.json")  # same prompts as the cache reference
 # CPU on purpose: keeps the GPU free and runs one model at a time on small cards.
 DEVICE = "cpu"
 
@@ -18,12 +18,9 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_logits_match_hugging_face():
-    import json
-
     from transformers import AutoModelForCausalLM
 
-    prompt_ids = json.loads(GOLDEN.read_text())[0]["input_ids"]
-    ids = torch.tensor([prompt_ids], device=DEVICE)
+    ids = torch.tensor([hf_reference.prompt_ids(hf_reference.PROMPTS[0])], device=DEVICE)
 
     ours = load_model(MODEL_DIR, device=DEVICE)
     ref = AutoModelForCausalLM.from_pretrained(MODEL_DIR, dtype=torch.bfloat16).to(DEVICE).eval()

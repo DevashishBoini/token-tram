@@ -1,0 +1,114 @@
+{
+  "label": "stage-00-naive",
+  "name": "roofline",
+  "mode": "roofline",
+  "workload": "c3f71be127df",
+  "summary": {
+    "peak_gflops": 15305.894396800732,
+    "bandwidth_gb_s": 182.29424631234858,
+    "points": [
+      {
+        "batch": 1,
+        "length": 128,
+        "gflop": 125.887643648,
+        "gb": 1.191968768,
+        "intensity": 105.61320650978668,
+        "limit": "compute",
+        "floor_ms": 8.224781929392723,
+        "step_ms": 37.26862237454043,
+        "busy_ms": 27.218588062500576,
+        "of_ceiling_percent": 22.068918584474897,
+        "achieved_gflops": 3377.8453730556594
+      },
+      {
+        "batch": 1,
+        "length": 512,
+        "gflop": 493.403045888,
+        "gb": 1.191968768,
+        "intensity": 413.93957554431495,
+        "limit": "compute",
+        "floor_ms": 32.23614596420658,
+        "step_ms": 78.56914775038604,
+        "busy_ms": 75.24854750000046,
+        "of_ceiling_percent": 41.02901315236449,
+        "achieved_gflops": 6279.857425150392
+      },
+      {
+        "batch": 1,
+        "length": 1024,
+        "gflop": 1036.036931584,
+        "gb": 1.191968768,
+        "intensity": 869.1812733670552,
+        "limit": "compute",
+        "floor_ms": 67.68875471926387,
+        "step_ms": 142.94000993686495,
+        "busy_ms": 139.8860994374991,
+        "of_ceiling_percent": 47.35465930718856,
+        "achieved_gflops": 7248.05414552305
+      },
+      {
+        "batch": 1,
+        "length": 2048,
+        "gflop": 2301.693329408,
+        "gb": 1.191968768,
+        "intensity": 1931.001374532659,
+        "limit": "compute",
+        "floor_ms": 150.37953808756868,
+        "step_ms": 277.78342181409243,
+        "busy_ms": 278.1678037500003,
+        "of_ceiling_percent": 54.135533757018344,
+        "achieved_gflops": 8285.927627993642
+      },
+      {
+        "batch": 1,
+        "length": 4096,
+        "gflop": 5554.560630784,
+        "gb": 1.191968768,
+        "intensity": 4659.988398944359,
+        "limit": "compute",
+        "floor_ms": 362.9033682569393,
+        "step_ms": 630.2652141857834,
+        "busy_ms": 637.1270973750024,
+        "of_ceiling_percent": 57.579469735730356,
+        "achieved_gflops": 8813.052831988727
+      }
+    ]
+  },
+  "engine": {
+    "peak_memory_bytes": 1343221760
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 3050 Laptop GPU, 115 MiB, 63, 1920 MHz, 45.22 W",
+    "after": "NVIDIA GeForce RTX 3050 Laptop GPU, 1581 MiB, 54, 210 MHz, 6.84 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-05T12:17:31+00:00",
+    "commit": "b8f7c87",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "torch": "2.14.1+cu130"
+  },
+  "config": {
+    "mode": "roofline",
+    "out": "results",
+    "label": "stage-00-naive",
+    "name": "roofline",
+    "seed": 0,
+    "lengths": [
+      128,
+      512,
+      1024,
+      2048,
+      4096
+    ],
+    "batch_sizes": [
+      1
+    ],
+    "skip": 4,
+    "measure": 16,
+    "windows": 3,
+    "model": "weights/Qwen3-0.6B",
+    "device": null
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "label": "stage-00-naive",
+  "name": "ctx-2048",
+  "mode": "latency",
+  "workload": "a43f70f75dfc",
+  "summary": {
+    "prefill_ms": {
+      "n": 5,
+      "mean": 271.81783398846164,
+      "p50": 273.5993289970793,
+      "p90": 276.03341459762305,
+      "p99": null
+    },
+    "decode_step_ms": {
+      "n": 315,
+      "mean": 290.1868871239472,
+      "p50": 290.83569801878184,
+      "p90": 295.72416921146214,
+      "p99": 300.0976509670727
+    },
+    "batch_ms": {
+      "n": 5,
+      "mean": 18553.601797798183,
+      "p50": 18604.82448199764,
+      "p90": 18834.376087214332,
+      "p99": null
+    }
+  },
+  "engine": {
+    "peak_memory_bytes": 1283365376
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 3050 Laptop GPU, 1527 MiB, 52, 285 MHz, 7.01 W",
+    "after": "NVIDIA GeForce RTX 3050 Laptop GPU, 1553 MiB, 86, 1740 MHz, 57.91 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-05T12:35:06+00:00",
+    "commit": "b8f7c87",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "torch": "2.14.1+cu130"
+  },
+  "config": {
+    "mode": "latency",
+    "out": "results",
+    "label": "stage-00-naive",
+    "name": "ctx-2048",
+    "seed": 0,
+    "batch_size": 1,
+    "input_len": 2048,
+    "output_len": 64,
+    "iterations": 5,
+    "num_warmups": 1,
+    "model": "weights/Qwen3-0.6B",
+    "device": null
+  }
+}
