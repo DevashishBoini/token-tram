@@ -13,7 +13,7 @@ for correctness checks, step statistics ("stats" returns them, "reset_stats" cle
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from multiprocessing.connection import Connection
 
 import torch
@@ -45,6 +45,7 @@ def run_engine(
     optimistic_admission: bool = True,
     prefix_cache: bool = False,
     control_conn: Connection | None = None,
+    on_ready: Callable[[], None] | None = None,
 ) -> None:
     engine = Engine(
         model, device, eos_token_ids, max_batch=max_batch, kv_budget_bytes=kv_budget_bytes,
@@ -63,6 +64,9 @@ def run_engine(
     poller = zmq.Poller()
     poller.register(requests, zmq.POLLIN)
     poller.register(control, zmq.POLLIN)
+
+    if on_ready is not None:
+        on_ready()
 
     def handle(msg) -> None:
         if isinstance(msg, Request):

@@ -51,7 +51,7 @@ import dataclasses
 import logging
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -61,13 +61,14 @@ from impl.generate import generate
 from impl.paged_kv import PagePool
 from impl.pipeline.messages import Event, Request
 from impl.radix_cache import RadixCache
-from impl.sampling import sample_token_tensor
+from impl.sampling import GREEDY_BELOW, sample_token_tensor
 from impl.scheduler import Job, Scheduler
 from impl.stats import EngineStats, StepKind
 
 logger = logging.getLogger("token_tram.engine")
 
 UNLIMITED_CREDITS = 2**62
+MAX_EARLY_ABORTS = 10_000  # aborts remembered for requests that have not arrived
 
 
 def kv_bytes_per_token(model: nn.Module) -> int:
@@ -137,7 +138,8 @@ class Engine:
         self.stats = EngineStats()
         self.progressed = False  # the last step() launched model work
         self._jobs: dict[str, Job] = {}  # live requests (waiting or running) by uid
-        self._aborted: set[str] = set()  # aborts that arrived before their request did
+        self._aborted: dict[str, None] = {}  # aborts that arrived before their request did, oldest first
+        self._ran = False  # the current step() ran the model
         self._in_flight: _Launched | None = None  # the last launched step, not yet read
         self._outbox: list[Event] = []
 
@@ -146,7 +148,18 @@ class Engine:
     def add_request(self, request: Request) -> None:
         """Queue a request. A request that cannot be taken is reported by the next step()."""
         if request.uid in self._aborted:
-            self._aborted.discard(request.uid)
+            del self._aborted[request.uid]
+            return
+        # checked here, because inside a step a bad value would fail the whole batch (and on a GPU an
+        # out-of-range id can leave the device unusable)
+        vocab = getattr(getattr(self.model, "config", None), "vocab_size", None)
+        if vocab is not None and not all(0 <= t < vocab for t in request.input_ids):
+            self._refuse(request, f"prompt has token ids outside the vocabulary of {vocab}")
+            return
+        try:
+            generator = torch.Generator(device=self.device).manual_seed(request.sampling["seed"])
+        except (ValueError, TypeError, OverflowError, RuntimeError) as exc:
+            self._refuse(request, f"invalid seed: {exc}")
             return
         if self.max_seq_len is not None:
             room = self.max_seq_len - len(request.input_ids)
@@ -161,7 +174,7 @@ class Engine:
             enqueued_at=time.perf_counter(),
             credits=self.buffer_tokens if self.buffer_tokens is not None else UNLIMITED_CREDITS,
             cancel_event=threading.Event(),
-            generator=torch.Generator(device=self.device).manual_seed(request.sampling["seed"]),
+            generator=generator,
         )
         status = self.sched.submit(job)
         if status == "queued":
@@ -180,17 +193,20 @@ class Engine:
 
     def abort(self, uid: str) -> None:
         job = self._jobs.get(uid)
-        if job is None:
-            self._aborted.add(uid)
+        if job is None:  # not here yet, or already finished
+            self._aborted[uid] = None
+            if len(self._aborted) > MAX_EARLY_ABORTS:
+                del self._aborted[next(iter(self._aborted))]
             return
         job.cancel_event.set()  # a running job stops at the next step
         if job in self.sched.waiting:
             self.sched.remove_waiting(job)
-            self._jobs.pop(uid, None)
+            self._finish(job, "cancelled")  # the processes downstream drop their state on this
 
     @torch.inference_mode()  # no autograd graph: it would keep every step's activations alive
     def step(self) -> list[Event]:
         """Advance by one step. Returns the events produced, in order."""
+        self._ran = False
         self._reap()
         plan = self.sched.next_prefill(self.prefill_token_budget)  # also admits waiting requests
         if self.pool is not None:
@@ -202,7 +218,7 @@ class Engine:
         if not self.overlap and self._in_flight is not None:
             self._read(self._in_flight)  # overlap off: read at once (the baseline)
             self._in_flight = None
-        self.progressed = launched is not None
+        self.progressed = self._ran  # true for a step that only prefilled a chunk, too
         events, self._outbox = self._outbox, []
         return events
 
@@ -302,18 +318,19 @@ class Engine:
         if plan and self._prefill_need(plan) > self.pool.free_pages:
             self._settle()  # victims must have no step in flight
             first_need = self.sched.plan_pages(*plan[0])
-            self._make_room(self._prefill_need(plan), exclude={id(j) for j, _ in plan})
+            keep = {id(j) for j, _ in plan}
+            self._make_room(lambda: self._prefill_need(plan), exclude=keep)
             plan = self._fit_plan(plan)
             if not plan and not any(j.decoding for j in self.sched.running):
                 # nothing can decode and the first piece does not fit: free the newest holder
                 # so the next plan can run (the requests here are all still prefilling)
-                self._make_room(first_need, exclude=set())
+                self._make_room(lambda: first_need, exclude=set())
                 plan = []
         if not plan:
             self._reclaim(self._decode_need())
         if not plan and self._decode_need() > self.pool.free_pages:
             self._settle()
-            self._make_room(self._decode_need(), exclude=set())
+            self._make_room(self._decode_need, exclude=set())
         return plan
 
     def _fit_plan(self, plan: list[tuple[Job, int]]) -> list[tuple[Job, int]]:
@@ -338,14 +355,14 @@ class Engine:
         if self.prefix is not None and self.pool.free_pages < need:
             self.pool.free(self.prefix.evict(need - self.pool.free_pages))
 
-    def _make_room(self, need: int, exclude: set[int]) -> None:
-        """Free pages until `need` are free: first evict cached pages, then preempt the most recently
-        admitted requests that hold pages. Only called with no step in flight, so the victims' caches
-        are settled."""
-        self._reclaim(need)
-        while self.pool.free_pages < need:
-            victim = next((j for j in reversed(self.sched.running)
-                           if id(j) not in exclude and j.cache is not None and j.cache.pages), None)
+    def _make_room(self, need_now: Callable[[], int], exclude: set[int]) -> None:
+        """Free pages until need_now() are free: first evict cached pages, then preempt the most
+        recently admitted requests that hold pages. The need is asked again after each preemption,
+        because a victim no longer needs pages of its own. Only called with no step in flight, so the
+        victims' caches are settled."""
+        self._reclaim(need_now())
+        while self.pool.free_pages < (need := need_now()):
+            victim = self.sched.victim(exclude)
             if victim is None:
                 logger.warning("pool short by %d page(s) with nothing left to preempt",
                                need - self.pool.free_pages)
@@ -354,13 +371,20 @@ class Engine:
                         victim.request.uid, victim.count, self.pool.free_pages, self.pool.num_pages)
             self.sched.preempt(victim)
             self.stats.note_preemption()
+            self._reclaim(need_now())  # the victim's cached prefix can be evicted now
 
     # ----- steps -----
 
-    def _sample(self, logits: torch.Tensor, job: Job) -> torch.Tensor:
-        s = job.request.sampling
-        return sample_token_tensor(logits, temperature=s["temperature"], top_k=s["top_k"],
-                                   top_p=s["top_p"], generator=job.generator)
+    def _sample(self, logits: torch.Tensor, jobs: list[Job]) -> torch.Tensor:
+        """One token per row of logits, (len(jobs),), left on the device. Greedy rows share one
+        argmax; each sampled row draws with its request's own parameters and generator."""
+        tokens = logits[:len(jobs)].argmax(dim=-1)
+        for row, job in enumerate(jobs):
+            s = job.request.sampling
+            if s["temperature"] >= GREEDY_BELOW:
+                tokens[row] = sample_token_tensor(logits[row], temperature=s["temperature"], top_k=s["top_k"],
+                                                  top_p=s["top_p"], generator=job.generator)
+        return tokens
 
     def _usage(self) -> dict:
         """Memory figures for the step records: reserved and stored positions, and what is allocated."""
@@ -387,13 +411,14 @@ class Engine:
                 self._outbox.append(Event("started", req.uid, text_mode=req.text_mode,
                                           queue_wait_ms=(time.perf_counter() - job.enqueued_at) * 1000))
             try:
-                if job.cache is None:  # paged: pages come as the sequence grows; contiguous: one buffer
+                if job.cache is None:  # the first piece of this sequence
+                    # paged: pages come as the sequence grows; contiguous: one buffer
                     job.cache = (self.pool.new_cache() if self.pool is not None
                                  else self.model.new_cache(job.prompt_len + req.max_new_tokens))
-                if job.shared:  # start after the pages taken from the prefix cache
-                    job.cache.adopt(job.shared)
-                if self.prefix is not None:
-                    self.stats.note_prefix(len(job.shared) * self.page_size, job.target_len)
+                    if job.shared:  # start after the pages taken from the prefix cache
+                        job.cache.adopt(job.shared)
+                    if self.prefix is not None:
+                        self.stats.note_prefix(len(job.shared) * self.page_size, job.target_len)
             except Exception as exc:
                 logger.exception("could not allocate the cache for request %s", req.uid)
                 job.error = str(exc)
@@ -410,14 +435,14 @@ class Engine:
         try:
             logits = self.model.prefill_batch(pieces, [job.cache for job, _ in prepared], samples)
             done = [job for (job, _), s in zip(prepared, samples) if s]
-            sampled = (torch.stack([self._sample(logits[row], job) for row, job in enumerate(done)])
-                       if done else None)
+            sampled = self._sample(logits, done) if done else None
         except Exception as exc:  # the batch failed: end these requests, keep the engine running
             logger.exception("prefill step failed for %d request(s)", len(prepared))
             for job, _ in prepared:
                 job.error = str(exc)
                 self._end(job, "error")
             return None
+        self._ran = True
         self.stats.record(StepKind.PREFILL, requests=len(prepared), tokens=sum(n for _, n in prepared),
                           chunked=sum(not finishes for finishes in completing),
                           running=len(self.sched.running), waiting=len(self.sched.waiting), **self._usage())
@@ -455,13 +480,14 @@ class Engine:
                 logits = self.model.decode_paged(tokens, [job.cache for job in ready])
             else:
                 logits = self.model.decode_batch(tokens, [job.cache for job in ready])  # (B, vocab)
-            sampled = torch.stack([self._sample(logits[row], job) for row, job in enumerate(ready)])
+            sampled = self._sample(logits, ready)
         except Exception as exc:  # the batch failed: end these requests, keep the engine running
             logger.exception("decode step failed for %d request(s)", len(ready))
             for job in ready:
                 job.error = str(exc)
                 self._end(job, "error")
             return None
+        self._ran = True
         self.stats.record(StepKind.DECODE, requests=len(ready), tokens=len(ready), chunked=0,
                           running=len(self.sched.running), waiting=len(self.sched.waiting), **self._usage())
         for job in ready:  # a request can have one step in flight already: this makes it two
@@ -485,9 +511,10 @@ class Engine:
         job.count += 1
         job.generated.append(token)
         job.last = token
-        self._outbox.append(Event("token", req.uid, token=token))
+        reason = None
         if not req.ignore_eos and token in self.eos:
-            return "stop"
-        if job.count >= req.max_new_tokens:
-            return "length"
-        return None
+            reason = "stop"
+        elif job.count >= req.max_new_tokens:
+            reason = "length"
+        self._outbox.append(Event("token", req.uid, token=token, reason=reason or ""))
+        return reason

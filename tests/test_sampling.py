@@ -54,6 +54,16 @@ def test_same_seed_gives_same_tokens():
     assert a == b
 
 
+def test_top_k_larger_than_the_vocabulary_keeps_everything():
+    logits = torch.tensor([0.1, 2.0, -1.0, 0.5])
+    assert set(draws(logits, 100, temperature=1.0, top_k=1000)) <= {0, 1, 2, 3}
+
+
+def test_near_zero_temperature_is_argmax():
+    logits = torch.tensor([0.1, 2.0, -1.0, 0.5])
+    assert set(draws(logits, 20, temperature=1e-45)) == {1}
+
+
 @pytest.mark.parametrize("kwargs", [{"top_p": 0.0}, {"top_p": 1.5}])
 def test_invalid_top_p_is_rejected_by_generate(kwargs):
     from impl.generate import generate

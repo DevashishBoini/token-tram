@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import torch
 
+GREEDY_BELOW = 1e-6  # a temperature this small is greedy: dividing by it would overflow into NaN
+
 
 def sample_token(
     logits: torch.Tensor,
@@ -37,13 +39,13 @@ def sample_token_tensor(
 
     No host sync happens here, so the engine can launch the next step before reading it.
     """
-    if temperature == 0.0:
+    if temperature < GREEDY_BELOW:
         return logits.argmax()
 
     logits = logits.float() / temperature
 
     if top_k > 0:
-        kth_value = torch.topk(logits, top_k).values[-1]
+        kth_value = torch.topk(logits, min(top_k, logits.shape[-1])).values[-1]
         logits = logits.masked_fill(logits < kth_value, float("-inf"))
 
     if top_p < 1.0:

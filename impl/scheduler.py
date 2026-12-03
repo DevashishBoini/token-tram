@@ -112,6 +112,7 @@ class Scheduler:
         self.running: list[Job] = []  # admitted (prefilling or decoding), in admission order
         self.reserved_tokens = 0
         self._admitted = 0
+        self._blocked: tuple | None = None  # what the last refused admission saw
 
     def pages_for(self, positions: int) -> int:
         return -(-positions // self.page_size)
@@ -139,6 +140,10 @@ class Scheduler:
             return None
         head = self.waiting[0]
         if self.optimistic:
+            # nothing it depends on has changed since it was refused: don't match its prefix again
+            seen = (id(head), self.free_pages() - pending_pages, len(self.running))
+            if seen == self._blocked:
+                return None
             self._take_prefix(head)  # lock first: what it matched must not count as evictable below
             # one page of headroom per running request, so an admission does not push the pool
             # straight into preemption on the next step
@@ -146,7 +151,9 @@ class Scheduler:
             need = self.pages_for(len(head.sequence)) - len(head.shared)
             if need + headroom > self.free_pages() - pending_pages:
                 self._drop_prefix(head)
+                self._blocked = seen
                 return None  # not enough free pages for the head of the queue; do not skip ahead
+            self._blocked = None
             self.waiting.popleft()
             head.reserved = 0
         else:
@@ -235,10 +242,11 @@ class Scheduler:
             left -= take
         return plan
 
-    def victim(self) -> Optional[Job]:
-        """The request to preempt when pages run out: the most recently admitted one that holds pages."""
+    def victim(self, exclude: set[int] = frozenset()) -> Optional[Job]:
+        """The request to preempt when pages run out: the most recently admitted one that holds pages,
+        leaving out those whose id() is in exclude."""
         for job in reversed(self.running):
-            if job.cache is not None and job.cache.pages:
+            if id(job) not in exclude and job.cache is not None and job.cache.pages:
                 return job
         return None
 

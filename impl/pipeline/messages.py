@@ -56,8 +56,10 @@ class Event:
     """engine -> detokenizer -> frontend. kind is one of:
       started   the engine began this request (carries queue wait and text_mode)
       rejected  the engine queue was full (the frontend answers 503)
-      token     one generated token (token id; text is the decoded delta in text mode)
-      finish    the request ended (reason: stop | length | cancelled | error; text is the unsent tail)
+      token     one generated token (token id; text is the decoded delta in text mode). reason is set
+                on the token that ends the request, and a finish event follows.
+      finish    the request ended (reason: stop | length | cancelled | error | unavailable; text is the
+                unsent tail)
     """
 
     kind: str

@@ -91,13 +91,16 @@ def naive_causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) ->
 
 
 def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, offset: int) -> torch.Tensor:
-    ## TODO : can this be memory optimised? Like could we have smaller Q,K,V instead of (seq, seq) because half of it is masked out?
     """Attention for new queries against all keys so far (cached ones included).
 
     q: (b, heads, num_new, d) for the positions offset..offset+num_new-1.
     k, v: (b, kv_heads, num_keys, d), with num_keys = offset + num_new. kv_heads divides heads.
     enable_gqa=True makes the kernel map query head h to KV head h // (heads // kv_heads),
     so each KV head serves its group of query heads. No expanded copy is written here.
+
+    Memory: q, k and v are not (seq, seq); only the score matrix would be. Whether future positions
+    are skipped depends on the kernel SDPA picks: a FlashAttention kernel can skip them for is_causal,
+    while a custom mask (chunked prefill, paged decode) is applied to computed scores.
 
     Query i (at position offset+i) may see keys 0..offset+i. Three cases:
 

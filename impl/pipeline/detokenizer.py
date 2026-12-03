@@ -10,18 +10,22 @@ dropped at "finish". Non-text requests pass token ids through unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import zmq
 
 from impl.pipeline.messages import Event
 from impl.tokenizer import StreamDetokenizer
 
 
-def run_detokenizer(tokenizer, addrs: dict[str, str]) -> None:
+def run_detokenizer(tokenizer, addrs: dict[str, str], on_ready: Callable[[], None] | None = None) -> None:
     ctx = zmq.Context()
     inbound = ctx.socket(zmq.PULL)
     inbound.bind(addrs["events"])
     to_frontend = ctx.socket(zmq.PUSH)
     to_frontend.connect(addrs["frontend"])
+    if on_ready is not None:
+        on_ready()
     states: dict[str, StreamDetokenizer | None] = {}
     try:
         while True:

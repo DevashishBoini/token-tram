@@ -13,8 +13,7 @@ REPLACEMENT = "�"  # what the decoder prints for an incomplete UTF-8 byte sequ
 
 
 class Tokenizer:
-    # TODO: handle thinking mode. encode_chat currently turns thinking off (enable_thinking=False),
-    # so the model answers directly. Support for the thinking block (requests, parsing, and output) is not done.
+    # Thinking mode is not supported, on purpose: encode_chat turns it off, so the model answers directly.
 
     def __init__(self, path: str):
         from transformers import AutoTokenizer  # imported here so the rest of impl stays light
@@ -39,36 +38,36 @@ class Tokenizer:
 class StreamDetokenizer:
     """Turns a growing list of token ids into text deltas.
 
-    One token is not always one character: a multi-byte character can be split across
-    tokens. So each step decodes all ids so far and returns only the new suffix. If the
-    text ends in a replacement character, the bytes are incomplete, so nothing is
-    returned until a later token completes them.
-
-    Cost: each push decodes the whole sequence, so a request costs O(n^2) in output
-    length. The benchmark measures this (see tokenizer_overhead in the result file).
+    One token is not always one character: a multi-byte character can be split across tokens. So a
+    step decodes a window of recent ids twice, without and with the unsent ones, and returns the
+    difference. The earlier ids give the decoder the context it needs to join them correctly. If the
+    text ends in a replacement character, the bytes are incomplete, so nothing is returned until a
+    later token completes them. The window moves forward each time text is sent, so a request costs
+    O(n) in output length, not O(n^2).
     """
 
     def __init__(self, tokenizer: Tokenizer):
         self._tokenizer = tokenizer
         self._ids: list[int] = []
-        self._sent = ""  # all text decoded so far that has already been returned to the caller
+        self._context = 0  # the window starts here
+        self._sent = 0  # ids up to here have had their text returned
 
     def push(self, token_id: int) -> str:
         self._ids.append(token_id)
-        text = self._tokenizer.decode(self._ids)
-        if text.endswith(REPLACEMENT):
-            return ""  # incomplete character; wait for the next token
-        return self._advance(text)
+        before, after = self._window()
+        if len(after) <= len(before) or after.endswith(REPLACEMENT):
+            return ""  # nothing new yet, or an incomplete character: wait for the next token
+        self._context, self._sent = self._sent, len(self._ids)
+        return after[len(before):]
 
     def finish(self) -> str:
         """Call once generation is over. Returns whatever is still unsent."""
-        return self._advance(self._tokenizer.decode(self._ids))
-
-    def _advance(self, text: str) -> str:
-        if not text.startswith(self._sent):
-            # The decoder rewrote text it had already produced. Nothing safe to send; keep the new text.
-            self._sent = text
+        if self._sent == len(self._ids):
             return ""
-        delta = text[len(self._sent):]  # the new text since the last return: what to send now
-        self._sent = text
-        return delta
+        before, after = self._window()
+        self._context = self._sent = len(self._ids)
+        return after[len(before):]
+
+    def _window(self) -> tuple[str, str]:
+        return (self._tokenizer.decode(self._ids[self._context:self._sent]),
+                self._tokenizer.decode(self._ids[self._context:]))

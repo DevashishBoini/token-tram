@@ -102,3 +102,16 @@ def test_unlock_without_lock_is_an_error():
 def test_insert_needs_whole_pages():
     with pytest.raises(AssertionError):
         RadixCache(PS).insert([1, 1, 2], [10, 11])
+
+
+def test_page_counts_follow_inserts_splits_locks_and_eviction():
+    tree = RadixCache(PS)
+    _, _, node = tree.insert(seq(1, 2, 3), [10, 11, 12])
+    tree.lock(node)
+    tree.insert(seq(1, 7), [10, 20])  # splits the locked node
+    tree.insert(seq(5), [30])
+    assert tree.cached_pages() == 5 and tree.evictable_pages() == 2
+    assert sorted(tree.evict(99)) == [20, 30]
+    assert tree.cached_pages() == 3 and tree.evictable_pages() == 0
+    tree.unlock(node)
+    assert tree.evictable_pages() == 3

@@ -152,23 +152,6 @@ def test_recomputing_after_preemption_gives_the_same_logits():
 
 
 @torch.no_grad()
-def test_paged_decode_single_request_matches_contiguous():
-    """Diagnostic: the same check as the batched test, for one request. If this passes and the batched
-    test fails, the difference comes from batching (padding, mask or per-row slots), not the layout."""
-    model = make_model()
-    prompt = torch.randint(0, CFG.vocab_size, (1, 5))
-    pool = make_pool(num_pages=8)
-    paged = pool.new_cache()
-    model(prompt, logits_to_keep=1, cache=paged)
-    alone = model.new_cache(6)
-    model(prompt, logits_to_keep=1, cache=alone)
-    nxt = torch.tensor([4])
-    torch.testing.assert_close(model.decode_paged(nxt, [paged])[0],
-                               model(nxt.view(1, 1), logits_to_keep=1, cache=alone)[0, -1],
-                               atol=1e-5, rtol=1e-5)
-
-
-@torch.no_grad()
 def test_adopted_prefix_gives_the_same_logits_as_a_full_prefill():
     """A request that starts from another request's full pages, and prefills only the rest of its
     prompt, must get the logits of prefilling the whole prompt itself."""

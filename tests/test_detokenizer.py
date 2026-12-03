@@ -37,3 +37,17 @@ def test_deltas_add_up_to_full_decode():
     text = "".join(deltas)
     assert text == tok.decode(ids)
     assert REPLACEMENT not in text
+
+
+def test_work_per_token_does_not_grow_with_the_output():
+    class Counting:
+        longest = 0
+
+        def decode(self, ids):
+            self.longest = max(self.longest, len(ids))
+            return "a" * len(ids)
+
+    tok = Counting()
+    detok = StreamDetokenizer(tok)
+    text = "".join(detok.push(1) for _ in range(200)) + detok.finish()
+    assert text == "a" * 200 and tok.longest <= 2

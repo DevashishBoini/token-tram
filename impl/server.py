@@ -2,7 +2,9 @@
 
   POST /v1/completions        OpenAI text completions (prompt string or token list -> text)
   POST /v1/chat/completions   OpenAI chat completions (messages -> assistant text)
-  POST /generate              token-id API used by the token-level benchmark
+  POST /generate              token ids in, token ids out
+  GET  /v1/models             the served model's name
+  GET  /health                200 while every pipeline process is alive, else 503
 
 OpenAI compatibility: request and response shapes, object names, finish_reason,
 usage, SSE streaming ("data: {...}" lines ending with "data: [DONE]"), and
@@ -20,7 +22,11 @@ Replies are dispatched through one shared listener:
     yields what it took;
   - after the client reads a token, the frontend sends Ack(uid) to the engine, which
     returns one credit. This bounds how many unread tokens exist end to end.
-If the client leaves before the request ends, Abort(uid) goes to the engine.
+If the client leaves before the request ends, queued or running, Abort(uid) goes to the engine.
+If a pipeline process exits, waiting requests end with an error instead of hanging.
+
+Streams: the last token's chunk carries finish_reason. With stream_options.include_usage, usage
+follows in a chunk of its own with empty choices, as in the OpenAI API.
 
 Response headers: X-Request-Id (the uid, also in the response id) and X-Queue-Wait-Ms.
 """
@@ -32,7 +38,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -48,6 +54,8 @@ from impl.pipeline.messages import Abort, Ack, Event, Tokenize
 logger = logging.getLogger("token_tram.frontend")
 
 MODEL_NAME = "token-tram"
+SEED_RANGE = {"ge": -(2**63), "le": 2**63 - 1}  # what a torch generator accepts
+POLL_S = 0.5  # how often a waiting request checks for a dead pipeline or a departed client
 
 
 class TokenRequest(BaseModel):
@@ -58,8 +66,12 @@ class TokenRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0)
     top_k: int = Field(default=0, ge=0)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
-    seed: int = 0
+    seed: int = Field(default=0, **SEED_RANGE)
     ignore_eos: bool = False
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool = False
 
 
 class CompletionRequest(BaseModel):
@@ -73,7 +85,8 @@ class CompletionRequest(BaseModel):
     n: int = 1
     stream: bool = False
     logprobs: int | None = None
-    seed: int = 0
+    stream_options: StreamOptions | None = None
+    seed: int = Field(default=0, **SEED_RANGE)
     top_k: int = Field(default=0, ge=0)  # extension
     ignore_eos: bool = False  # extension
 
@@ -93,7 +106,8 @@ class ChatCompletionRequest(BaseModel):
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
     n: int = 1
     stream: bool = False
-    seed: int = 0
+    stream_options: StreamOptions | None = None
+    seed: int = Field(default=0, **SEED_RANGE)
     top_k: int = Field(default=0, ge=0)  # extension
     ignore_eos: bool = False  # extension
 
@@ -101,8 +115,9 @@ class ChatCompletionRequest(BaseModel):
 class Frontend:
     """Owns the ZMQ sockets to the other processes, and the reply buffers (ack_map, event_map)."""
 
-    def __init__(self, addrs: dict[str, str]):
+    def __init__(self, addrs: dict[str, str], alive: Callable[[], bool] | None = None):
         self.addrs = addrs
+        self.alive = alive or (lambda: True)  # are the other pipeline processes still there
         self.ack_map: dict[str, list[Event]] = {}  # uid -> replies not yet taken
         self.event_map: dict[str, asyncio.Event] = {}  # uid -> "new replies arrived"
         self.ctx: zmq.asyncio.Context | None = None
@@ -152,7 +167,12 @@ class Frontend:
     async def _take_batch(self, uid: str) -> list[Event]:
         """Wait until replies arrive, then take them all: wait, clear, swap."""
         event = self.event_map[uid]
-        await event.wait()
+        while not event.is_set():
+            try:
+                await asyncio.wait_for(event.wait(), POLL_S)
+            except asyncio.TimeoutError:
+                if not self.alive():
+                    return [Event("finish", uid, reason="unavailable", error="a pipeline process has exited")]
         event.clear()
         batch = self.ack_map[uid]
         self.ack_map[uid] = []
@@ -173,14 +193,29 @@ class Frontend:
                 if ev.kind == "finish":
                     return
 
-    async def open(self, msg: Tokenize) -> tuple[Event, AsyncIterator[Event]]:
+    async def open(self, msg: Tokenize,
+                   request: Request | None = None) -> tuple[Event, AsyncIterator[Event]] | None:
         """Send a request and wait for its first reply: started (queue wait known), rejected, or
-        a finish with an error (a tokenizer failure)."""
+        a finish with an error. Returns None if the client left while the request was queued."""
         self.new_user(msg.uid)
         await self.to_tokenizer.send_pyobj(msg)
         gen = self.replies(msg.uid)
-        first = await gen.__anext__()
-        return first, gen
+        first = asyncio.ensure_future(gen.__anext__())
+        answered = False
+        try:
+            while True:
+                done, _ = await asyncio.wait({first}, timeout=POLL_S)
+                if done:
+                    answered = True
+                    return first.result(), gen
+                if request is not None and await request.is_disconnected():
+                    return None
+        finally:
+            if not answered:
+                first.cancel()
+                logger.info("request %s: the client left while it was queued; aborting it", msg.uid)
+                await self.to_engine.send_pyobj(Abort(msg.uid))
+                self.end_user(msg.uid)
 
     async def guarded(self, uid: str, first: Event, gen: AsyncIterator[Event],
                       request: Request | None) -> AsyncIterator[Event]:
@@ -227,6 +262,25 @@ def _usage(finish: Event) -> dict:
     }
 
 
+def _gone() -> JSONResponse:
+    """For a client that already left: nobody reads this."""
+    return JSONResponse(status_code=499, content=_error("client closed the request"))
+
+
+async def _with_last_token_merged(events: AsyncIterator[Event]) -> AsyncIterator[Event]:
+    """The engine marks the token that ends a request. Fold the finish event that follows into it,
+    so a stream's last chunk carries both the token and finish_reason."""
+    last: Event | None = None
+    async for ev in events:
+        if ev.kind == "token" and ev.reason:
+            last = ev
+        elif ev.kind == "finish" and last is not None:
+            ev.text, ev.token = last.text + ev.text, last.token
+            yield ev
+        elif ev.kind != "started":
+            yield ev
+
+
 def _headers(uid: str, started: Event) -> dict[str, str]:
     return {"X-Request-Id": uid, "X-Queue-Wait-Ms": f"{started.queue_wait_ms:.3f}"}
 
@@ -244,14 +298,17 @@ async def _first_failure(frontend: Frontend, uid: str, first: Event) -> JSONResp
     if first.kind == "rejected":
         frontend.end_user(uid)
         return _busy()
-    if first.kind == "finish":  # only a tokenizer error can end a request before it starts
+    if first.kind == "finish":  # refused by the tokenizer or the engine, or the pipeline is gone
         frontend.end_user(uid)
+        if first.reason == "unavailable":
+            return JSONResponse(status_code=503, content=_error(first.error))
         return _bad_request(first.error or "request failed")
     return None
 
 
-def create_app(addrs: dict[str, str]) -> FastAPI:
-    frontend = Frontend(addrs)
+def create_app(addrs: dict[str, str], alive: Callable[[], bool] | None = None,
+               model_name: str = MODEL_NAME) -> FastAPI:
+    frontend = Frontend(addrs, alive)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -269,14 +326,27 @@ def create_app(addrs: dict[str, str]) -> FastAPI:
         param = str(first["loc"][-1]) if first.get("loc") else None
         return _bad_request(f"{param}: {first['msg']}" if param else first["msg"], param)
 
-    # ----- token-id API (benchmark) -----
+    @app.get("/health")
+    async def health():
+        if not frontend.alive():
+            return JSONResponse(status_code=503, content=_error("a pipeline process has exited"))
+        return {"status": "ok"}
+
+    @app.get("/v1/models")
+    async def models():
+        return {"object": "list", "data": [{"id": model_name, "object": "model", "root": model_name}]}
+
+    # ----- token-id API -----
 
     @app.post("/generate")
     async def generate_tokens(request: Request, body: TokenRequest):
         uid = uuid.uuid4().hex
         msg = Tokenize(uid, body.input_ids, None, body.max_new_tokens, _sampling(body),
                        body.ignore_eos, text_mode=False)
-        first, gen = await frontend.open(msg)
+        opened = await frontend.open(msg, request)
+        if opened is None:
+            return _gone()
+        first, gen = opened
         failed = await _first_failure(frontend, uid, first)
         if failed is not None:
             return failed
@@ -301,7 +371,10 @@ def create_app(addrs: dict[str, str]) -> FastAPI:
         uid = uuid.uuid4().hex
         msg = Tokenize(uid, body.prompt, None, body.max_tokens, _sampling(body), body.ignore_eos,
                        text_mode=True)
-        first, gen = await frontend.open(msg)
+        opened = await frontend.open(msg, request)
+        if opened is None:
+            return _gone()
+        first, gen = opened
         failed = await _first_failure(frontend, uid, first)
         if failed is not None:
             return failed
@@ -318,14 +391,18 @@ def create_app(addrs: dict[str, str]) -> FastAPI:
             return out
 
         if body.stream:
+            separate_usage = bool(body.stream_options and body.stream_options.include_usage)
+
             async def events() -> AsyncIterator[bytes]:
-                async for ev in frontend.guarded(uid, first, gen, request):
+                async for ev in _with_last_token_merged(frontend.guarded(uid, first, gen, request)):
                     if ev.kind == "token":
                         yield _sse(chunk(ev.text, None))
                     elif ev.kind == "finish":
                         if ev.error:
                             raise RuntimeError(ev.error)
-                        yield _sse(chunk(ev.text, ev.reason, _usage(ev)))
+                        yield _sse(chunk(ev.text, ev.reason, None if separate_usage else _usage(ev)))
+                        if separate_usage:
+                            yield _sse({**chunk("", None, _usage(ev)), "choices": []})
                 yield b"data: [DONE]\n\n"
 
             return StreamingResponse(events(), media_type="text/event-stream", headers=headers)
@@ -344,7 +421,10 @@ def create_app(addrs: dict[str, str]) -> FastAPI:
         uid = uuid.uuid4().hex
         msg = Tokenize(uid, None, [m.model_dump() for m in body.messages], body.max_tokens,
                        _sampling(body), body.ignore_eos, text_mode=True)
-        first, gen = await frontend.open(msg)
+        opened = await frontend.open(msg, request)
+        if opened is None:
+            return _gone()
+        first, gen = opened
         failed = await _first_failure(frontend, uid, first)
         if failed is not None:
             return failed
@@ -361,15 +441,19 @@ def create_app(addrs: dict[str, str]) -> FastAPI:
             return out
 
         if body.stream:
+            separate_usage = bool(body.stream_options and body.stream_options.include_usage)
+
             async def events() -> AsyncIterator[bytes]:
                 yield _sse(chunk({"role": "assistant", "content": ""}, None))
-                async for ev in frontend.guarded(uid, first, gen, request):
+                async for ev in _with_last_token_merged(frontend.guarded(uid, first, gen, request)):
                     if ev.kind == "token":
                         yield _sse(chunk({"content": ev.text}, None))
                     elif ev.kind == "finish":
                         if ev.error:
                             raise RuntimeError(ev.error)
-                        yield _sse(chunk({"content": ev.text}, ev.reason, _usage(ev)))
+                        yield _sse(chunk({"content": ev.text}, ev.reason, None if separate_usage else _usage(ev)))
+                        if separate_usage:
+                            yield _sse({**chunk({}, None, _usage(ev)), "choices": []})
                 yield b"data: [DONE]\n\n"
 
             return StreamingResponse(events(), media_type="text/event-stream", headers=headers)

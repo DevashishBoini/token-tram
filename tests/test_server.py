@@ -5,6 +5,7 @@ Same code as the real processes, just started with threads. TestClient must be a
 manager so the frontend's lifespan (its reply listener) runs.
 """
 
+import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,8 +20,9 @@ from impl.generate import generate
 from impl.pipeline.detokenizer import run_detokenizer
 from impl.pipeline.engine import run_engine
 from impl.pipeline.launch import make_addresses
+from impl.pipeline.messages import Tokenize
 from impl.pipeline.tokenizer_proc import run_tokenizer
-from impl.server import create_app
+from impl.server import Frontend, create_app
 
 VOCAB = 16
 
@@ -192,7 +194,7 @@ def test_completion_stream_events_and_done_marker():
     events = sse_events(resp.text)
     assert events[-1] == "[DONE]"
     chunks = events[:-1]
-    assert len(chunks) == 4  # one event per token (3), plus the final event with finish_reason
+    assert len(chunks) == 3  # one event per token; the last one carries finish_reason
     assert all(c["object"] == "text_completion" for c in chunks)
     assert all(c["choices"][0]["finish_reason"] is None for c in chunks[:-1])
     assert chunks[-1]["choices"][0]["finish_reason"] == "length"
@@ -254,3 +256,59 @@ def test_chat_stream_starts_with_role_and_ends_with_done():
     assert chunks[0]["choices"][0]["delta"] == {"role": "assistant", "content": ""}
     assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks) == "klm"
     assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+
+
+# ----- usage chunk, health, bad input, departures -----
+
+def test_stream_with_include_usage_sends_usage_in_its_own_chunk():
+    with serve() as c:
+        resp = c.post("/v1/completions", json={"prompt": "hi", "max_tokens": 3, "temperature": 0,
+                                               "ignore_eos": True, "stream": True,
+                                               "stream_options": {"include_usage": True}})
+    chunks = sse_events(resp.text)[:-1]
+    assert [bool(ch["choices"]) for ch in chunks] == [True, True, True, False]
+    assert chunks[2]["choices"][0]["finish_reason"] == "length" and "usage" not in chunks[2]
+    assert chunks[3]["usage"] == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+
+
+def test_models_and_health():
+    with serve() as c:
+        assert c.get("/health").status_code == 200
+        assert c.get("/v1/models").json()["data"][0]["id"] == "token-tram"
+
+
+@pytest.mark.parametrize("seed", [2**64, -(2**64)])
+def test_seed_out_of_range_is_a_400(seed):
+    with serve() as c:
+        assert c.post("/generate", json={"input_ids": [1], "max_new_tokens": 2, "seed": seed}).status_code == 400
+
+
+def test_dead_pipeline_answers_503_instead_of_hanging():
+    app = create_app(make_addresses(), alive=lambda: False)  # nothing is listening
+    with TestClient(app) as c:
+        assert c.get("/health").status_code == 503
+        assert c.post("/generate", json={"input_ids": [1], "max_new_tokens": 2}).status_code == 503
+
+
+def test_client_that_leaves_while_queued_is_aborted():
+    class Departed:
+        async def is_disconnected(self):
+            return True
+
+    async def scenario():
+        frontend = Frontend(make_addresses())  # no engine: the request never starts
+        await frontend.start()
+        sent = []
+
+        async def record(msg):
+            sent.append(msg)
+
+        frontend.to_engine.send_pyobj = record
+        try:
+            opened = await frontend.open(Tokenize("u1", [1], None, 2, {}, True, False), Departed())
+        finally:
+            await frontend.stop()
+        return opened, sent, frontend.ack_map
+
+    opened, sent, waiting = asyncio.run(scenario())
+    assert opened is None and [m.uid for m in sent] == ["u1"] and waiting == {}

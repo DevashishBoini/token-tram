@@ -8,14 +8,14 @@ Sockets (ZMQ):
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import zmq
 
 from impl.pipeline.messages import Event, Request, Tokenize
 
 
-def run_tokenizer(tokenizer, addrs: dict[str, str]) -> None:
+def run_tokenizer(tokenizer, addrs: dict[str, str], on_ready: Callable[[], None] | None = None) -> None:
     ctx = zmq.Context()
     inbound = ctx.socket(zmq.PULL)
     inbound.bind(addrs["tokenize"])
@@ -23,6 +23,8 @@ def run_tokenizer(tokenizer, addrs: dict[str, str]) -> None:
     to_engine.connect(addrs["requests"])
     to_detok = ctx.socket(zmq.PUSH)
     to_detok.connect(addrs["events"])
+    if on_ready is not None:
+        on_ready()
     try:
         while True:
             msg: Tokenize = inbound.recv_pyobj()

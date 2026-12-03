@@ -29,6 +29,7 @@ only through evict().
 
 from __future__ import annotations
 
+import heapq
 import itertools
 from typing import Optional
 
@@ -55,6 +56,8 @@ class RadixCache:
         self._clock = itertools.count(1)  # logical time: every access takes the next tick
         self.root = Node(None, (), [], 0)
         self.root.ref = 1  # the root is never evicted
+        self._cached = 0  # pages in the tree
+        self._locked = 0  # of those, pages in nodes with a lock
 
     # ----- lookup -----
 
@@ -131,6 +134,7 @@ class RadixCache:
                 rest = pages[pos // ps:]
                 child = Node(node, tuple(tokens[pos:]), list(rest), tick)
                 node.children[key] = child
+                self._cached += len(rest)
                 final += rest
                 node = child
                 break
@@ -152,6 +156,8 @@ class RadixCache:
 
     def lock(self, node: Optional[Node]) -> None:
         while node is not None:
+            if node.ref == 0:
+                self._locked += len(node.pages)
             node.ref += 1
             node = node.parent
 
@@ -159,44 +165,48 @@ class RadixCache:
         while node is not None:
             assert node.ref > 0, "unlock without a lock"
             node.ref -= 1
+            if node.ref == 0:
+                self._locked -= len(node.pages)
             node = node.parent
 
     # ----- eviction -----
 
-    def _nodes(self):
-        stack = list(self.root.children.values())
-        while stack:
-            node = stack.pop()
-            yield node
-            stack.extend(node.children.values())
-
     def evictable_pages(self) -> int:
         """Pages no running request holds. A node with no lock has no locked descendant (a lock
-        covers all ancestors), so all of these can be evicted, leaves first.
-
-        TODO: inefficient. This (and cached_pages) walks the whole tree on every call, and the
-        scheduler calls it on every admission attempt. Keep running counters instead: cached pages
-        updated in insert/evict, locked pages updated in lock/unlock when a node's ref goes 0 <-> 1."""
-        return sum(len(n.pages) for n in self._nodes() if n.ref == 0)
+        covers all ancestors), so all of these can be evicted, leaves first."""
+        return self._cached - self._locked
 
     def cached_pages(self) -> int:
-        return sum(len(n.pages) for n in self._nodes())
+        return self._cached
+
+    def _unlocked_leaves(self) -> list[Node]:
+        leaves, stack = [], list(self.root.children.values())
+        while stack:
+            node = stack.pop()
+            if node.children:
+                stack.extend(node.children.values())
+            elif node.ref == 0:
+                leaves.append(node)
+        return leaves
 
     def evict(self, n_pages: int) -> list[int]:
         """Remove unlocked leaves, least recently used first, until at least n_pages are freed (or no
         unlocked leaf is left). Returns the freed pages; the caller returns them to the pool.
         A parent that loses its last child becomes a leaf and can go next.
 
-        TODO: inefficient. Every loop iteration walks the whole tree to find the unlocked leaves, then
-        scans them again for the oldest, so freeing k leaves costs O(k * n). Collect the leaves once and
-        keep them in a heap on last_access (push the parent when it becomes an unlocked leaf), which
-        makes one call O(n + k log n)."""
+        One walk collects the leaves into a heap: O(nodes + k log nodes) for k leaves removed."""
+        if n_pages <= 0:
+            return []
+        order = itertools.count()  # breaks ties between equal access times
+        heap = [(leaf.last_access, next(order), leaf) for leaf in self._unlocked_leaves()]
+        heapq.heapify(heap)
         freed: list[int] = []
-        while len(freed) < n_pages:
-            leaves = [n for n in self._nodes() if n.is_leaf and n.ref == 0]
-            if not leaves:
-                break
-            leaf = min(leaves, key=lambda n: n.last_access)
-            del leaf.parent.children[leaf.tokens[:self.page_size]]
+        while heap and len(freed) < n_pages:
+            _, _, leaf = heapq.heappop(heap)
+            parent = leaf.parent
+            del parent.children[leaf.tokens[:self.page_size]]
+            self._cached -= len(leaf.pages)
             freed += leaf.pages
+            if parent is not self.root and not parent.children and parent.ref == 0:
+                heapq.heappush(heap, (parent.last_access, next(order), parent))
         return freed
