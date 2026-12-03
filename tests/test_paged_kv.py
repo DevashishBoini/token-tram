@@ -102,12 +102,12 @@ def test_reservations_round_up_to_whole_pages():
     assert s.tokens_needed(job) == 32  # 30 positions -> two pages of 16
 
 
-@torch.no_grad()
-def test_paged_batched_decode_matches_contiguous_per_row():
+def check_batched_paged_decode(before_pool=lambda: None):
     """Several requests of different lengths decoded together on pages: same logits as each one
-    decoded alone on a contiguous cache."""
+    decoded alone on a contiguous cache. before_pool runs after the model is built, before the pool."""
     model = make_model()
     prompts = [torch.randint(0, CFG.vocab_size, (n,)) for n in (3, 7, 5)]
+    before_pool()
     pool = make_pool(num_pages=32)
     paged = [pool.new_cache() for _ in prompts]
     model.prefill_batch(prompts, paged)
@@ -120,6 +120,11 @@ def test_paged_batched_decode_matches_contiguous_per_row():
         single = model(nxt[i].view(1, 1), logits_to_keep=1, cache=alone)[0, -1]
         torch.testing.assert_close(batched[i], single, atol=1e-5, rtol=1e-5)
     assert [c.length for c in paged] == [len(p) + 1 for p in prompts]
+
+
+@torch.no_grad()
+def test_paged_batched_decode_matches_contiguous_per_row():
+    check_batched_paged_decode()
 
 
 @torch.no_grad()
@@ -161,3 +166,62 @@ def test_paged_decode_single_request_matches_contiguous():
     torch.testing.assert_close(model.decode_paged(nxt, [paged])[0],
                                model(nxt.view(1, 1), logits_to_keep=1, cache=alone)[0, -1],
                                atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_adopted_prefix_gives_the_same_logits_as_a_full_prefill():
+    """A request that starts from another request's full pages, and prefills only the rest of its
+    prompt, must get the logits of prefilling the whole prompt itself."""
+    model = make_model()
+    prompt = torch.randint(0, CFG.vocab_size, (1, 11))  # two full pages of 4, then 3 more
+    pool = make_pool(num_pages=16)
+
+    owner = pool.new_cache()
+    model(prompt[:, :8], logits_to_keep=1, cache=owner)  # computes the shared prefix
+    reader = pool.new_cache()
+    reader.adopt(owner.pages[:2])
+    assert reader.length == 8 and reader.shared == 2
+    resumed = model(prompt[:, 8:], logits_to_keep=1, cache=reader)
+
+    full = model(prompt, logits_to_keep=1, cache=make_pool(num_pages=16).new_cache())
+    torch.testing.assert_close(resumed, full, atol=1e-5, rtol=1e-5)
+    assert len(reader.pages) == 3 and reader.pages[:2] == owner.pages[:2]
+
+
+def test_free_returns_only_the_pages_the_cache_owns():
+    pool = make_pool(num_pages=8)
+    owner = pool.new_cache()
+    with torch.no_grad():
+        make_model()(torch.randint(0, CFG.vocab_size, (1, 8)), cache=owner)  # two pages
+    reader = pool.new_cache()
+    reader.adopt(owner.pages)
+    reader.ensure(12)  # one page of its own
+    assert pool.used_pages == 3
+    reader.free()
+    assert pool.used_pages == 2  # the shared pages stay where they were
+
+
+def test_share_swaps_in_the_trees_pages_and_frees_the_duplicates():
+    pool = make_pool(num_pages=8)
+    cache = pool.new_cache()
+    cache.ensure(8)  # two own pages
+    mine = list(cache.pages)
+    tree_page = pool.alloc(1)[0]  # a page the tree holds for the same first four tokens
+    cache.share([tree_page, mine[1]], unused=[mine[0]])
+    assert cache.pages == [tree_page, mine[1]] and cache.shared == 2
+    assert pool.free_pages == 8 - 3 + 1  # the duplicate went back; the tree's page and the other two stay out
+    assert cache.slot_ids[:4].tolist() == [tree_page * 4 + i for i in range(4)]
+
+
+@torch.no_grad()
+def test_batched_decode_does_not_depend_on_what_memory_held_before(monkeypatch):
+    """Padding and the unwritten tail of a page are masked in attention, but a masked NaN still poisons
+    the result (0 x NaN). Memory handed out by torch.empty is NaN here, as leftover GPU memory can be;
+    the pool must not rely on it."""
+    real_empty = torch.empty
+
+    def poisoned_empty(*size, dtype=None, **kwargs):
+        out = real_empty(*size, dtype=dtype, **kwargs)
+        return out.fill_(float("nan")) if out.is_floating_point() else out
+
+    check_batched_paged_decode(lambda: monkeypatch.setattr(torch, "empty", poisoned_empty))

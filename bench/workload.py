@@ -21,6 +21,7 @@ def make_requests(
     seed: int,
     pool: list[int] | None = None,
     output_range: tuple[int, int] | None = None,
+    shared_prefix_len: int = 0,
 ) -> list[Request]:
     """`count` requests with random prompts of `prompt_len` tokens.
 
@@ -32,7 +33,13 @@ def make_requests(
     output_range=(lo, hi) gives each request its own output length, drawn uniformly
     from [lo, hi] (stage 5 uses 16 to 512). It uses a separate random stream, so the
     prompts are the same with or without it.
+
+    shared_prefix_len=n makes the first n tokens of every prompt the same (a system prompt, say),
+    drawn from its own random stream; the rest of each prompt is its own. 0 gives the prompts
+    above unchanged. n must be below prompt_len.
     """
+    if not 0 <= shared_prefix_len < prompt_len:
+        raise ValueError("shared_prefix_len must be at least 0 and below prompt_len")
     rng = random.Random(seed)
     if pool is None:
         high = vocab_size - 1024
@@ -40,9 +47,12 @@ def make_requests(
     else:
         draw = lambda: rng.choice(pool)  # noqa: E731
     length_rng = random.Random(seed + 1)
+    prefix_rng = random.Random(seed + 2)
+    shared = [prefix_rng.randrange(vocab_size - 1024) if pool is None else prefix_rng.choice(pool)
+              for _ in range(shared_prefix_len)]
     requests = []
     for _ in range(count):
-        prompt = [draw() for _ in range(prompt_len)]
+        prompt = shared + [draw() for _ in range(prompt_len - shared_prefix_len)]
         new_tokens = length_rng.randint(*output_range) if output_range else output_len
         requests.append(Request(prompt, new_tokens))
     return requests

@@ -69,7 +69,8 @@ Correctness gate first. Golden references exist for both settings (`reference/go
 
 ```bash
 poetry run pytest tests/test_golden.py -v
-poetry run pytest tests/ -v
+mkdir -p results
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
 ```
 
 Benchmark, cache on and then off, on the same commit and workload:
@@ -170,7 +171,7 @@ Correctness gate, before reading any benchmark number:
 
 ```bash
 mkdir -p results
-poetry run pytest tests/ -v
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
 ```
 
 Batched run with overlap on (the default):
@@ -260,7 +261,7 @@ Correctness gate:
 
 ```bash
 mkdir -p results
-poetry run pytest tests/ -v
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
 ```
 
 Paged run (the default layout):
@@ -306,6 +307,80 @@ What to compare:
 - **Preemptions:** `summary.engine.preemptions` in the result file. Each one is recomputation, so count them with the throughput.
 
 The benefit appears when outputs are shorter than the maximum: optimistic admission admits more requests than their worst case would allow, and the pages they do not use go to other requests. When outputs are long, preemptions cost recomputation, and the throughput can fall. The comparison below shows which case the workload is in.
+
+## Prefix cache (stage 7)
+
+Requests often start with the same tokens: a system prompt, a shared document, the earlier turns of a conversation. Their keys and values for those positions are identical, so computing them again for every request is wasted prefill. The prefix cache remembers which pages hold them, so a new request takes those pages and prefills only what follows. This builds on the paged cache: a shared prefix is shared pages.
+
+**How it works here** (`impl/radix_cache.py`, used by the scheduler and engine):
+
+- **Radix tree:** each node holds a run of whole pages: the token ids they cover and the pool page ids. The path from the root spells a token sequence, and the pages along it are its cache. Children are keyed by their first page of tokens. If a new sequence agrees with the first `k` pages of a node and then differs, the node is split in two; only the tree changes, no page moves.
+- **Whole pages only:** a partly filled page is still being written by its request, so it is never shared. A cached page is full and is never written again, so sharing needs no copy-on-write.
+- **Lookup at admission:** the request's sequence is matched in the tree (the prompt, or after a preemption the prompt plus its output so far). At least one token is always left to prefill: the step that finishes the prompt produces the logits for the first output token. The matched pages become the first pages of the request's cache, and its prefill starts after them.
+- **Locks:** a request locks the tree node it matched while it runs. A lock counts every node up to the root, so those pages cannot be evicted under it. The lock is returned when the request ends, is preempted, or is taken back before running.
+- **Publishing:** when a prompt finishes prefill, and again when a request ends, its full pages are inserted into the tree under their tokens. Only positions whose keys and values are stored and whose tokens are known are inserted (a step in flight can have run ahead of the tokens read). If another request already inserted the same tokens, the request switches to the tree's pages and frees its own copies. A request that failed with an error does not publish.
+- **Eviction:** cached pages that no request holds count as free for admission. When the pool needs room, the engine evicts unlocked leaves, least recently used first (a parent whose last child was evicted can follow), before it preempts any request.
+
+**What it does not do:** it is off by default and needs the paged layout with optimistic admission (`--prefix-cache` refuses `--contiguous-kv` and `--reserve-admission`). Scheduling stays FIFO and does not reorder requests to favour cache hits. The tree walks all nodes to evict, which is fine for the sizes here.
+
+**Accounting:** `summary.engine.prefix_hit_tokens` and `prefix_hit_rate` count the prompt positions taken from the cache against the positions looked up (a preempted request that is admitted again is counted again). `KV used/alloc` counts a shared page once, and includes pages that only the cache holds, so a warm cache lowers it.
+
+Tests: `tests/test_radix_cache.py` (matching, splitting, duplicates, locks, eviction), `tests/test_paged_kv.py` (a request that starts from shared pages gets the logits of a full prefill; `free` leaves shared pages alone), `tests/test_prefix_scheduler.py` (admission, locks, publishing), and `tests/test_prefix_engine.py` (the engine on a tiny model gives the same tokens as direct generation and reports hits).
+
+### Commands for stage 7
+
+Same 4 GB settings as stage 6. Use the token API: the completions route re-tokenizes the prompt text, which can change where the shared prefix ends (see the known issue under stage 3). `--shared-prefix-len 96` makes the first 96 tokens of every 128-token prompt the same, which is 6 full pages of 16. Each configuration starts with an empty cache, and its warmup requests fill it with the shared prefix.
+
+Correctness gate:
+
+```bash
+mkdir -p results
+poetry run pytest tests/ -v 2>&1 | tee results/pytest.log
+```
+
+Paged baseline on the shared-prefix workload (no cache):
+
+```bash
+poetry run python -m bench.run_http --api token --stage 07-base \
+    --prompt-lens 128 --shared-prefix-len 96 --output-min 16 --output-max 128 \
+    --concurrency 1 16 --requests 16 --warmup 2 \
+    --max-batch 16 --kv-budget-gib 1.0 2>&1 | tee results/run-07-base.log
+```
+
+The same workload with the prefix cache:
+
+```bash
+poetry run python -m bench.run_http --api token --stage 07-prefix --prefix-cache \
+    --prompt-lens 128 --shared-prefix-len 96 --output-min 16 --output-max 128 \
+    --concurrency 1 16 --requests 16 --warmup 2 \
+    --max-batch 16 --kv-budget-gib 1.0 2>&1 | tee results/run-07-prefix.log
+```
+
+The cost when nothing is shared: random prompts with the cache on. Compare it with the baseline above, which computes the same amount of work:
+
+```bash
+poetry run python -m bench.run_http --api token --stage 07-unique --prefix-cache \
+    --prompt-lens 128 --output-min 16 --output-max 128 \
+    --concurrency 1 16 --requests 16 --warmup 2 \
+    --max-batch 16 --kv-budget-gib 1.0 2>&1 | tee results/run-07-unique.log
+```
+
+Comparison. Replace `<commit>` with the hash in each run's `wrote ...` line:
+
+```bash
+poetry run python -m bench.compare_runs --out results/stage-07-compare \
+    base=results/stage-07-base-token-<commit>/result.json \
+    prefix=results/stage-07-prefix-token-<commit>/result.json \
+    unique=results/stage-07-unique-token-<commit>/result.json
+```
+
+What to compare:
+
+- **Hit rate:** the `prefix hit` column. With a 96-token shared prefix in 128-token prompts the expected rate is about 75% (96 of 128 positions); the base run shows 0%.
+- **Prefill work:** `prefill_tokens` in the result file and TTFT p50. The prefix run should prefill about a quarter of the tokens, and its time to first token should drop, most of all at concurrency 16 where prompts queue behind each other.
+- **Throughput and E2E:** tok/s and E2E p50 at concurrency 16. Output lengths are short here (16 to 128), so prefill is a large share of each request and the saving shows.
+- **Overhead:** the unique run against the base run. Hit rate should be near 0% and throughput close to the base; the gap is the cost of matching, publishing and the pages the cache keeps.
+- **Correctness:** `served_matches_direct` must be true in the prefix run.
 
 ## Serving benchmark (stage 3)
 
@@ -416,6 +491,7 @@ impl/
   sampling.py      next-token choice: greedy, or temperature / top-k / top-p
   kv_cache.py      preallocated per-layer keys and values for one request (stage 4)
   paged_kv.py      page pool and per-request block table, for paged KV (stage 6)
+  radix_cache.py   radix tree from token prefixes to KV pages, with locks and LRU eviction (stage 7)
   generate.py      generation loop, KV cache on by default (use_cache=False is stage 1); greedy is temperature 0
   tokenizer.py     text <-> ids with the model's tokenizer; streaming detokenizer (stage 3)
   server.py        frontend (HTTP): OpenAI-style /v1/completions and /v1/chat/completions, /generate; reply listener (stage 3)
@@ -447,6 +523,9 @@ tests/
   test_kv_cache.py     cached logits and tokens match the no-cache forward; chunked prefill; capacity (tiny random model)
   test_paged_kv.py     paged decoding matches the contiguous cache; batched paged decode; recomputation after preemption (tiny random model)
   test_preemption.py   optimistic admission, preemption, replay and un-admission on a real page pool (no model)
+  test_radix_cache.py  prefix tree: match, split, duplicates, locks, eviction (no model, no torch)
+  test_prefix_scheduler.py  prefix matching at admission, locks, publishing, eviction-aware admission (no model)
+  test_prefix_engine.py     engine with the prefix cache: same tokens as direct generation, hits reported (tiny random model)
   test_batch.py        batched decode matches one request at a time; scheduler admission rules and worked schedule (tiny random model)
   test_stats.py        step records, totals, reset and snapshot (no model)
   test_plot_http.py    HTTP benchmark charts, including the step charts (synthetic results)
@@ -463,3 +542,4 @@ To add a model family: add `impl/models/<family>.py` with a `CausalLM` subclass 
 - [ ] Stage 4: KV cache (output 64/256/1024, cache on vs off)
 - [ ] Stage 5: continuous batching (sampled output 16 to 512, concurrency 16 and 64, batch vs one-at-a-time)
 - [ ] Stage 6: paged KV cache (page pool and block table; utilization against the contiguous baseline)
+- [ ] Stage 7: prefix cache (radix tree over token prefixes; shared-prefix workload, hit rate, prefill saved)

@@ -36,12 +36,19 @@ output so far is kept, so the tokens it produces afterwards are the same. optimi
 reserves each request's worst case at admission instead, and paged_kv=False keeps one contiguous
 buffer per request, reserved the same way.
 
+Prefix cache (prefix_cache=True, needs the paged layout and optimistic admission): full pages of
+every prompt, and of every finished request, are kept in a radix tree (impl/radix_cache.py) keyed by
+their tokens. A new request whose sequence starts with cached tokens takes those pages and prefills
+only the rest. Cached pages no running request holds are evicted, least recently used first, when the
+pool needs room, before any request is preempted.
+
 Tracing: every launched step is recorded (impl/stats.py): its kind, the requests and tokens it
 carried, how many prefill pieces were partial prompts, the running and waiting counts, and the
 memory figures. Preemptions are counted.
 
 control_conn (a multiprocessing connection) is for the benchmark: peak memory, direct generation
-for correctness checks, and step statistics ("stats" returns them, "reset_stats" clears them).
+for correctness checks, step statistics ("stats" returns them, "reset_stats" clears them), and
+"clear_prefix", which empties the prefix cache.
 It is served only when nothing is running.
 """
 
@@ -61,6 +68,7 @@ from torch import nn
 
 from impl.generate import generate
 from impl.paged_kv import PagePool
+from impl.radix_cache import RadixCache
 from impl.pipeline.messages import Abort, Ack, Event, Request
 from impl.sampling import sample_token_tensor
 from impl.scheduler import Job, Scheduler
@@ -96,8 +104,11 @@ def run_engine(
     paged_kv: bool = True,
     page_size: int = 16,
     optimistic_admission: bool = True,
+    prefix_cache: bool = False,
     control_conn: Connection | None = None,
 ) -> None:
+    if prefix_cache and not (paged_kv and optimistic_admission):
+        raise ValueError("the prefix cache needs the paged layout with optimistic admission")
     ctx = zmq.Context()
     requests = ctx.socket(zmq.PULL)
     requests.bind(addrs["requests"])
@@ -111,6 +122,7 @@ def run_engine(
 
     eos = tuple(eos_token_ids)
     pool: PagePool | None = None
+    prefix: RadixCache | None = RadixCache(page_size) if prefix_cache else None
     if paged_kv:  # one pool of pages sized by the budget; requests take pages as they grow
         cfg = model.config
         num_pages = kv_budget_bytes // (page_size * kv_bytes_per_token)
@@ -118,7 +130,8 @@ def run_engine(
                         device=device, dtype=next(model.parameters()).dtype)
         kv_budget_tokens = num_pages * page_size
         sched = Scheduler(max_batch, kv_budget_tokens, max_queue, page_size=page_size,
-                          optimistic=optimistic_admission, free_pages=lambda: pool.free_pages)
+                          optimistic=optimistic_admission, prefix=prefix,
+                          free_pages=lambda: pool.free_pages + (prefix.evictable_pages() if prefix else 0))
     else:  # contiguous: a request reserves its whole sequence as one buffer
         kv_budget_tokens = kv_budget_bytes // kv_bytes_per_token  # the scheduler counts token positions
         sched = Scheduler(max_batch, kv_budget_tokens, max_queue)
@@ -128,7 +141,11 @@ def run_engine(
 
     def usage() -> dict:
         """Memory figures for the step records: reserved and stored positions, and what is allocated."""
-        used = sum(j.cache.length for j in sched.running if j.cache is not None)
+        # a shared page is stored once, in the tree, however many requests read it
+        used = sum(j.cache.length - getattr(j.cache, "shared", 0) * page_size
+                   for j in sched.running if j.cache is not None)
+        if prefix is not None:
+            used += prefix.cached_pages() * page_size
         if pool is not None:
             pages = pool.used_pages
             return {"reserved": sched.reserved_tokens, "used": used, "pages_used": pages,
@@ -228,6 +245,8 @@ def run_engine(
         return None
 
     def end(job: Job, reason: str) -> None:
+        if reason != "error":  # a failed step leaves the cache unreliable; the others stored valid pages
+            sched.publish(job)
         sched.release(job)
         finish(job, reason)
 
@@ -279,14 +298,21 @@ def run_engine(
                 budget -= need
                 continue
             for later, _ in reversed(plan[i:]):  # give back the new admissions, last one first
-                if later.cache is None and later.prefilled == 0:
+                if later.cache is None:  # admitted this round, nothing launched for it yet
                     sched.unadmit(later)
             break
         return kept
 
+    def reclaim(need: int) -> None:
+        """Evict cached pages no running request holds until `need` pages are free, or none are left."""
+        if prefix is not None and pool.free_pages < need:
+            pool.free(prefix.evict(need - pool.free_pages))
+
     def make_room(need: int, exclude: set[int]) -> None:
-        """Preempt the most recently admitted requests that hold pages until `need` pages are free.
-        Only called with no step in flight, so the victims' caches are settled."""
+        """Free pages until `need` are free: first evict cached pages, then preempt the most recently
+        admitted requests that hold pages. Only called with no step in flight, so the victims' caches
+        are settled."""
+        reclaim(need)
         while pool.free_pages < need:
             victim = next((j for j in reversed(sched.running)
                            if id(j) not in exclude and j.cache is not None and j.cache.pages), None)
@@ -312,6 +338,10 @@ def run_engine(
                 if job.cache is None:  # paged: pages come as the sequence grows; contiguous: one buffer
                     job.cache = (pool.new_cache() if pool is not None
                                  else model.new_cache(job.prompt_len + req.max_new_tokens))
+                if job.shared:  # start after the pages taken from the prefix cache
+                    job.cache.adopt(job.shared)
+                if prefix is not None:
+                    stats.note_prefix(len(job.shared) * page_size, job.target_len)
             except Exception as exc:
                 logger.exception("could not allocate the cache for request %s", req.uid)
                 job.error = str(exc)
@@ -343,6 +373,8 @@ def run_engine(
             job.prefilled += n
             if finishes and job.replay is not None:
                 job.replay = None  # recomputed after a preemption: the next input is already known (job.last)
+            if finishes:
+                sched.publish(job)  # its prompt's full pages can serve the next request
         if not done:
             return None  # only intermediate chunks, or recomputation: nothing to read
         for job in done:
@@ -412,6 +444,10 @@ def run_engine(
             reply = generate(model, torch.tensor([cmd[1]], device=device), cmd[2], eos_token_ids=())
         elif name == "stats":
             reply = stats.snapshot()
+        elif name == "clear_prefix":  # benchmark: start a configuration with an empty prefix cache
+            if prefix is not None:
+                pool.free(prefix.evict(prefix.cached_pages()))
+            reply = None
         elif name == "reset_stats":
             stats.reset()
             reply = None
@@ -424,11 +460,16 @@ def run_engine(
         while True:
             drain(0)
             if control_conn is not None and in_flight is None and not sched.running and control_conn.poll():
-                handle_control()
+                try:
+                    handle_control()
+                except EOFError:  # the other end closed (the benchmark is gone): serve requests without it
+                    control_conn = None
                 continue
             reap()
             plan = sched.next_prefill(prefill_token_budget)  # also admits waiting requests
             if pool is not None:
+                if plan:
+                    reclaim(prefill_need(plan))  # cached pages nobody holds make room first
                 if plan and prefill_need(plan) > pool.free_pages:
                     if in_flight is not None:  # victims must have no step in flight
                         read(in_flight)
@@ -441,6 +482,8 @@ def run_engine(
                         # so the next plan can run (the requests here are all still prefilling)
                         make_room(first_need, exclude=set())
                         plan = []
+                if not plan:
+                    reclaim(decode_need())
                 if not plan and decode_need() > pool.free_pages:
                     if in_flight is not None:
                         read(in_flight)

@@ -126,6 +126,7 @@ def format_row(summary: dict) -> str:
         f"{summary['request_per_s']:6.3f} req/s | {summary['output_tok_per_s']:7.1f} tok/s | "
         f"decode batch {summary['engine']['avg_decode_batch']:5.2f} (max {summary['engine']['max_decode_batch']}) | "
         f"prefill steps {summary['engine']['prefill_steps']:5d} | chunks {summary['engine']['chunked_pieces']} | "
+        f"preempt {summary['engine']['preemptions']} | prefix hit {summary['engine']['prefix_hit_rate']:.0%} | "
         f"peak {mem_text}"
     )
 
@@ -154,6 +155,10 @@ def main() -> None:
     parser.add_argument("--contiguous-kv", action="store_true",
                         help="baseline: one contiguous buffer per request instead of pages")
     parser.add_argument("--page-size", type=int, default=16, help="token positions per KV page")
+    parser.add_argument("--prefix-cache", action="store_true",
+                        help="keep full pages in a prefix tree and reuse them (paged, optimistic admission)")
+    parser.add_argument("--shared-prefix-len", type=int, default=0,
+                        help="tokens every prompt starts with in common (a system prompt); must be below each prompt length")
     parser.add_argument("--no-overlap", action="store_true",
                         help="read each decode step's tokens before launching the next (the baseline)")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 16, 64])
@@ -173,6 +178,11 @@ def main() -> None:
     if args.output_min is not None and args.output_min > args.output_max:
         parser.error("--output-min must not exceed --output-max")
 
+    if args.prefix_cache and (args.contiguous_kv or args.reserve_admission):
+        parser.error("--prefix-cache needs the paged layout with optimistic admission")
+    if args.shared_prefix_len >= min(args.prompt_lens):
+        parser.error("--shared-prefix-len must be below every prompt length")
+
     cuda = args.device == "cuda"
     cfg = ModelConfig.from_pretrained(args.model)
     tokenizer = Tokenizer(args.model)  # for the workload and the text measurements, in this process
@@ -185,6 +195,7 @@ def main() -> None:
         prompt_len: make_requests(
             vocab_size=cfg.vocab_size, prompt_len=prompt_len, output_len=args.output_len,
             count=args.warmup + args.requests, seed=args.seed, pool=pool, output_range=output_range,
+            shared_prefix_len=args.shared_prefix_len,
         )
         for prompt_len in args.prompt_lens
     }
@@ -195,7 +206,7 @@ def main() -> None:
                         kv_budget_bytes=int(args.kv_budget_gib * 2**30),
                         prefill_token_budget=args.prefill_token_budget, overlap=not args.no_overlap,
                         paged_kv=not args.contiguous_kv, page_size=args.page_size,
-                        optimistic_admission=not args.reserve_admission)
+                        optimistic_admission=not args.reserve_admission, prefix_cache=args.prefix_cache)
     load_s = pipeline.start()
     server, thread = start_server(create_app(pipeline.addrs), args.port)
     base_url = f"http://127.0.0.1:{args.port}"
@@ -232,6 +243,7 @@ def main() -> None:
                 pipeline.call("empty_cache")
             items = [make_item(args.api, req, tokenizer) for req in workloads[prompt_len]]
             for concurrency in args.concurrency:
+                pipeline.call("clear_prefix")  # every configuration starts with an empty prefix cache
                 asyncio.run(run_load(base_url, items[: args.warmup], 1))  # warmup, not measured
                 if cuda:
                     pipeline.call("reset_peak")
@@ -279,6 +291,8 @@ def main() -> None:
         "overlap_schedule": not args.no_overlap,
         "kv_layout": "contiguous" if args.contiguous_kv else f"paged (page size {args.page_size})",
         "admission": "reserve" if (args.contiguous_kv or args.reserve_admission) else "optimistic",
+        "prefix_cache": args.prefix_cache,
+        "shared_prefix_len": args.shared_prefix_len,
         "dtype": "bfloat16 (impl.loader default)",
         "transport": "HTTP/1.1 on 127.0.0.1 (uvicorn + FastAPI); "
                      + ("NDJSON token stream" if args.api == "token" else "SSE, OpenAI completions shape"),

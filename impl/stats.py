@@ -48,6 +48,12 @@ class EngineStats:
         self.peak_used = 0
         self.peak_pages_used = 0
         self.preemptions = 0
+        self.prefix_hit_tokens = 0  # prompt positions taken from the prefix cache instead of computed
+        self.prefix_prompt_tokens = 0  # prompt positions of the requests that were looked up
+
+    def note_prefix(self, hit_tokens: int, prompt_tokens: int) -> None:
+        self.prefix_hit_tokens += hit_tokens
+        self.prefix_prompt_tokens += prompt_tokens
 
     def note_preemption(self) -> None:
         self.preemptions += 1
@@ -84,6 +90,9 @@ class EngineStats:
             "peak_used_positions": self.peak_used,
             "peak_pages_used": self.peak_pages_used,
             "preemptions": self.preemptions,
+            "prefix_hit_tokens": self.prefix_hit_tokens,
+            "prefix_hit_rate": (self.prefix_hit_tokens / self.prefix_prompt_tokens
+                                if self.prefix_prompt_tokens else 0.0),
             "utilization": self.utilization(),
         }
 

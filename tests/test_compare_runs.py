@@ -51,3 +51,11 @@ def test_plot_writes_a_png_per_chart(tmp_path):
     path = tmp_path / "latency.png"
     plot(rows, [("e2e_p50_s", "E2E p50"), ("ttft_p50_s", "TTFT p50")], "Latency", "seconds", path)
     assert path.read_bytes().startswith(PNG_MAGIC)
+
+
+def test_table_shows_preemptions_and_prefix_hits():
+    rows = rows_of("prefix", [config(128, 16, 4.0, {"avg_decode_batch": 9.0, "chunked_pieces": 0,
+                                                    "preemptions": 3, "prefix_hit_rate": 0.75})])
+    line = table(rows).splitlines()[-1]
+    assert line.split()[-2:] == ["3", "75%"]
+    assert table(rows_of("old", [config(128, 1, 2.0)])).splitlines()[-1].split()[-2:] == ["n/a", "n/a"]
