@@ -12,6 +12,7 @@ import tempfile
 import time
 from typing import Any
 
+from impl.engine import kv_bytes_per_token
 from impl.pipeline.detokenizer import run_detokenizer
 from impl.pipeline.engine import run_engine
 from impl.pipeline.tokenizer_proc import run_tokenizer
@@ -39,15 +40,11 @@ def _engine_main(model_path, device, eos, addrs, max_queue, buffer_tokens, stall
     start = time.perf_counter()
     model = load_model(model_path, device=device)
     conn.send(("ready", time.perf_counter() - start))
-    cfg = model.config
-    elem = next(model.parameters()).element_size()
-    # K and V, for every layer and every stored KV head: what one token costs in the cache.
-    kv_bytes_per_token = 2 * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * elem
     run_engine(model, device, eos, addrs, max_queue, buffer_tokens, stall_timeout_s,
-               max_batch, kv_budget_bytes, kv_bytes_per_token,
+               max_batch, kv_budget_bytes, kv_bytes_per_token(model),
                prefill_token_budget=prefill_token_budget, overlap=overlap, paged_kv=paged_kv, page_size=page_size,
                optimistic_admission=optimistic_admission, prefix_cache=prefix_cache,
-               max_seq_len=cfg.max_position_embeddings, control_conn=conn)
+               max_seq_len=model.config.max_position_embeddings, control_conn=conn)
 
 
 def _tokenizer_main(model_path, addrs):
