@@ -172,7 +172,11 @@ class RadixCache:
 
     def evictable_pages(self) -> int:
         """Pages no running request holds. A node with no lock has no locked descendant (a lock
-        covers all ancestors), so all of these can be evicted, leaves first."""
+        covers all ancestors), so all of these can be evicted, leaves first.
+
+        TODO: inefficient. This (and cached_pages) walks the whole tree on every call, and the
+        scheduler calls it on every admission attempt. Keep running counters instead: cached pages
+        updated in insert/evict, locked pages updated in lock/unlock when a node's ref goes 0 <-> 1."""
         return sum(len(n.pages) for n in self._nodes() if n.ref == 0)
 
     def cached_pages(self) -> int:
@@ -181,7 +185,12 @@ class RadixCache:
     def evict(self, n_pages: int) -> list[int]:
         """Remove unlocked leaves, least recently used first, until at least n_pages are freed (or no
         unlocked leaf is left). Returns the freed pages; the caller returns them to the pool.
-        A parent that loses its last child becomes a leaf and can go next."""
+        A parent that loses its last child becomes a leaf and can go next.
+
+        TODO: inefficient. Every loop iteration walks the whole tree to find the unlocked leaves, then
+        scans them again for the oldest, so freeing k leaves costs O(k * n). Collect the leaves once and
+        keep them in a heap on last_access (push the parent when it becomes an unlocked leaf), which
+        makes one call O(n + k log n)."""
         freed: list[int] = []
         while len(freed) < n_pages:
             leaves = [n for n in self._nodes() if n.is_leaf and n.ref == 0]
