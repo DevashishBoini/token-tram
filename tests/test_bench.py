@@ -139,3 +139,12 @@ def test_report_shows_change_and_never_mixes_workloads(tmp_path):
     assert "150.0 (+50%)" in text
     assert text.count("## throughput") == 2 and "900.0 (" not in text
     json.loads((tmp_path / "rung-00" / "throughput.json").read_text())
+
+
+def test_report_lines_up_decode_step_by_prompt_length(tmp_path):
+    for label, ms in (("stage-00", 80.0), ("stage-01", 40.0)):
+        metrics.save_json(tmp_path / label / "ctx-512.json", {
+            "label": label, "name": "ctx-512", "mode": "latency", "workload": "w", "config": {"input_len": 512},
+            "summary": {"decode_step_ms": {"p50": ms}}})
+    text = report.build(tmp_path, charts=False)
+    assert "## Decode step by sequence length" in text and "| 512 | 80.0 | 40.0 (-50%) |" in text

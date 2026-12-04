@@ -90,10 +90,57 @@ def chart(path: Path, title: str, ylabel: str, labels: list[str], series: dict[s
     plt.close(fig)
 
 
+def context_sweep(groups: dict, root: Path, charts: bool) -> list[str]:
+    """Decode step time against sequence length, from the latency runs named ctx-<length>."""
+    steps: dict[str, dict[int, float]] = defaultdict(dict)  # label -> length -> ms
+    for (mode, name, _), by_label in groups.items():
+        if mode != "latency" or not name.startswith("ctx-"):
+            continue
+        for label, result in by_label.items():
+            value = lookup(result["summary"], "decode_step_ms.p50")
+            if value is not None:
+                steps[label][int(result["config"]["input_len"])] = value
+    if not steps:
+        return []
+    labels = sorted(steps)
+    lengths = sorted({n for by_length in steps.values() for n in by_length})
+    lines = ["| prompt tokens | " + " | ".join(labels) + " |", "|---" * (len(labels) + 1) + "|"]
+    for n in lengths:
+        previous, cells = None, []
+        for label in labels:
+            value = steps[label].get(n)
+            cells.append(cell(value, previous))
+            previous = value
+        lines.append(f"| {n} | " + " | ".join(cells) + " |")
+    section = ["", "## Decode step by sequence length", "", "\n".join(lines)]
+    if charts:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots(figsize=(8, 4.5))
+        for label in labels:
+            xs = sorted(steps[label])
+            ax.plot(xs, [steps[label][n] for n in xs], marker="o", label=label)
+        ax.set_title("Decode step p50 against prompt length")
+        ax.set_xlabel("prompt tokens")
+        ax.set_ylabel("milliseconds")
+        ax.grid(alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(root / "decode-step-by-length.png", dpi=150)
+        plt.close(fig)
+        section += ["", "![decode step by length](decode-step-by-length.png)"]
+    return section
+
+
 def build(root: Path, charts: bool = True) -> str:
     sections = ["# Benchmark results", "",
                 "Times are in milliseconds. Brackets show the change against the row above."]
-    for (mode, name, workload), by_label in sorted(load_results(root).items()):
+    groups = load_results(root)
+    sections += context_sweep(groups, root, charts)
+    for (mode, name, workload), by_label in sorted(groups.items()):
         sections += ["", f"## {name}", "", f"Mode `{mode}`, workload `{workload}`.", "", table(mode, by_label)]
         if not charts:
             continue

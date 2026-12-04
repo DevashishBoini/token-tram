@@ -29,6 +29,7 @@ def run(args: argparse.Namespace) -> dict:
     batch = datasets.random_dataset(args.batch_size, args.input_len, args.output_len, 0.0,
                                     args.seed, eng.vocab_size)
     prefill, step, total = [], [], []
+    gpu_before = metrics.gpu_state()
     for i in range(args.num_warmups + args.iterations):
         eng.reset()  # also empties the prefix cache, so every iteration computes its prompts
         records, duration = drive(eng, batch, "latency", show_progress=False)
@@ -49,4 +50,5 @@ def run(args: argparse.Namespace) -> dict:
             "batch_ms": metrics.distribution_ms(total),
         },
         "engine": eng.stats(),
+        "gpu": {"before": gpu_before, "after": metrics.gpu_state()},
     }
