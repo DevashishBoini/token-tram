@@ -23,10 +23,11 @@ bench() { # <name> <mode> [args...]
     python -m bench "$mode" --label "$label" --name "$name" "$@" ${extra[@]+"${extra[@]}"} || failed+=("$name")
 }
 
-# arrival rates, calibrated once and then frozen
-main_rate=1.0   # the common traffic
-long_rate=0.5   # the mix with long prompts
-prefix_rate=0.5 # the shared-prefix suite
+# arrival rates, calibrated once (about 70% of the continuous engine's capacity on each load:
+# 1.20, 1.23 and 1.75 requests per second on an RTX 3050 Laptop) and then frozen
+main_rate=0.8   # the common traffic
+long_rate=0.8   # the mix with long prompts
+prefix_rate=1.2 # the shared-prefix suite
 
 # the loads every stage is compared on: 256 tokens in and 128 out, each varied by half
 load=(--input-len 256 --output-len 128 --range-ratio 0.5)
@@ -35,6 +36,8 @@ bench ladder-throughput  throughput "${load[@]}" --num-prompts 64
 bench ladder-serve-light serve "${load[@]}" --num-prompts 100 --request-rate 0.1 --repeats 1
 bench ladder-serve-main  serve "${load[@]}" --num-prompts 200 --request-rate "$main_rate"
 bench coldstart          coldstart
+bench roofline           roofline
+bench roofline-batch     roofline --lengths 256 --batch-sizes 1 2 4 8 16
 
 # how a decode step grows with the length of the sequence: one request at a time
 for len in 128 512 1024 2048 4096; do

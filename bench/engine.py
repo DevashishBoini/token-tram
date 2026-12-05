@@ -11,6 +11,8 @@ from bench.types import Request, TokenEvent
 
 class Engine(Protocol):
     vocab_size: int
+    model_config: object  # the model's dimensions
+    kv_cache: bool  # whether a step reuses earlier tokens' keys and values
 
     def add_request(self, request: Request) -> None: ...
 
@@ -79,6 +81,7 @@ class TokenTram:
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded  # mostly the KV pool allocation
         self.vocab_size = cfg.vocab_size
+        self.model_config, self.kv_cache = cfg, True  # for the roofline's counts
         self._uids: dict[str, int] = {}
         self._next = 0
 

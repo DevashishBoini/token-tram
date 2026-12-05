@@ -143,7 +143,9 @@ def save_json(path: Path, result: dict) -> None:
 def format_summary(summary: dict) -> str:
     lines = []
     for key, value in summary.items():
-        if isinstance(value, dict):
+        if isinstance(value, list):
+            lines.append(f"  {key:<28}{len(value)} entries, see the JSON")
+        elif isinstance(value, dict):
             parts = "  ".join(f"{k} {v:.1f}" if isinstance(v, float) else f"{k} {v if v is not None else '-'}"
                               for k, v in value.items())
             lines.append(f"  {key:<28}{parts}")

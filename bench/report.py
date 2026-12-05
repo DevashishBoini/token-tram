@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import statistics
 from collections import defaultdict
 from pathlib import Path
 
@@ -203,6 +204,61 @@ def prefix_sweep(groups: dict, root: Path, charts: bool) -> list[str]:
     return section
 
 
+def roofline_section(groups: dict, root: Path, charts: bool) -> list[str]:
+    """Each stage's decode steps against the ceilings measured in the same run."""
+    section = []
+    for (mode, name, workload), by_label in sorted(groups.items()):
+        if mode != "roofline":
+            continue
+        lines = ["| run | batch | length | GFLOP | GB read | FLOP/byte | limit | floor ms | step ms "
+                 "| % of ceiling | GPU busy ms |", "|---" * 11 + "|"]
+        for label in sorted(by_label):
+            for p in by_label[label]["summary"]["points"]:
+                lines.append(
+                    f"| {label} | {p['batch']} | {p['length']} | {p['gflop']:.2f} | {p['gb']:.2f} "
+                    f"| {p['intensity']:.1f} | {p['limit']} | {p['floor_ms']:.1f} | {p['step_ms']:.1f} "
+                    f"| {p['of_ceiling_percent']:.0f} | {number(p['busy_ms'])} |")
+        ceilings = ", ".join(f"{label} {r['summary']['peak_gflops']:.0f} GFLOP/s and "
+                             f"{r['summary']['bandwidth_gb_s']:.0f} GB/s" for label, r in sorted(by_label.items()))
+        section += ["", f"## {name}", "", f"Measured ceilings: {ceilings}.", "", "\n".join(lines)]
+        if charts:
+            file = f"{name}-{workload}.png"
+            roofline_chart(root / file, name, by_label)
+            section += ["", f"![roofline]({file})"]
+    return section
+
+
+def roofline_chart(path: Path, title: str, by_label: dict[str, dict]) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    points = [p for r in by_label.values() for p in r["summary"]["points"]]
+    peak = statistics.median(r["summary"]["peak_gflops"] for r in by_label.values())
+    bandwidth = statistics.median(r["summary"]["bandwidth_gb_s"] for r in by_label.values())
+    low = min(p["intensity"] for p in points) / 2
+    high = max(max(p["intensity"] for p in points), peak / bandwidth) * 2
+    xs = [low * (high / low) ** (i / 200) for i in range(201)]
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(xs, [min(peak, x * bandwidth) for x in xs], color="black", label="ceiling")
+    for label in sorted(by_label):
+        own = by_label[label]["summary"]["points"]
+        ax.scatter([p["intensity"] for p in own], [p["achieved_gflops"] for p in own], label=label)
+        for p in own:
+            ax.annotate(f"b{p['batch']}/{p['length']}", (p["intensity"], p["achieved_gflops"]), fontsize=7)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_title(f"{title}: decode steps under the GPU's ceilings")
+    ax.set_xlabel("FLOPs per byte read")
+    ax.set_ylabel("achieved GFLOP/s")
+    ax.grid(alpha=0.3, which="both")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def build(root: Path, charts: bool = True) -> str:
     sections = ["# Benchmark results", "",
                 "Times are in milliseconds; three values are p50 / p90 / p99. Brackets show the change "
@@ -210,7 +266,10 @@ def build(root: Path, charts: bool = True) -> str:
     groups = load_results(root)
     sections += context_sweep(groups, root, charts)
     sections += prefix_sweep(groups, root, charts)
+    sections += roofline_section(groups, root, charts)
     for (mode, name, workload), by_label in sorted(groups.items()):
+        if mode == "roofline":
+            continue
         sections += ["", f"## {name}", "", f"Mode `{mode}`, workload `{workload}`.", "", table(mode, by_label)]
         if not charts:
             continue

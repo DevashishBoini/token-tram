@@ -6,7 +6,7 @@ import random
 
 import pytest
 
-from bench import datasets, load, metrics, report
+from bench import datasets, load, metrics, report, roofline
 from bench.driver import arrival_times, drive
 from bench.types import Request, RequestRecord, TokenEvent
 
@@ -203,3 +203,47 @@ def test_report_lines_up_decode_step_by_prompt_length(tmp_path):
             "summary": {"decode_step_ms": {"p50": ms}}})
     text = report.build(tmp_path, charts=False)
     assert "## Decode step by sequence length" in text and "| 512 | 80.0 | 40.0 (-50%) |" in text
+
+
+CFG = argparse.Namespace(num_layers=2, hidden_size=8, intermediate_size=16, num_heads=2, num_kv_heads=1,
+                         head_dim=4, vocab_size=100)
+
+
+def test_step_cost_counts_weights_once_and_kv_per_request():
+    layers, head, pair = 2 * 8 * (16 + 8 + 48), 800, 2 * 2 * 8
+    flops, read = roofline.step_cost(CFG, batch=3, context=10, cached=True)
+    assert flops == 2 * 3 * (layers + head + pair * 10)
+    assert read == (layers + head) * 2 + 3 * 10 * 2 * 2 * 4 * 2
+    flops, read = roofline.step_cost(CFG, batch=1, context=10, cached=False)
+    assert flops == 2 * (layers * 10 + head + pair * 55) and read == (layers + head) * 2
+
+
+def test_bound_and_busy_time():
+    assert roofline.bound(100.0, 10.0, peak_flops=100.0, bandwidth=100.0) == ("compute", 1.0)
+    assert roofline.bound(10.0, 200.0, peak_flops=100.0, bandwidth=100.0) == ("memory", 2.0)
+    assert roofline.busy_time([(0, 2), (1, 3), (5, 6)]) == 4
+
+
+def test_window_times_the_stretch_after_the_first_tokens():
+    class Counting(FakeEngine):
+        def reset(self, keep_cache=False):
+            self.stepped = 0
+
+        def step(self):
+            self.stepped += 1
+            return super().step()
+
+    eng = Counting()
+    seconds, steps = roofline.window(eng, [Request(0, [1], 10), Request(1, [1], 10)], skip=2, measure=5)
+    assert steps == 5 and seconds >= 0 and eng.stepped == 10 and not eng.has_unfinished()
+
+
+def test_report_puts_roofline_points_in_a_table(tmp_path):
+    point = dict(batch=1, length=128, gflop=1.2, gb=1.2, intensity=1.0, limit="memory", floor_ms=6.0,
+                 step_ms=40.0, busy_ms=None, of_ceiling_percent=15.0, achieved_gflops=30.0)
+    metrics.save_json(tmp_path / "stage-01" / "roofline.json", {
+        "label": "stage-01", "name": "roofline", "mode": "roofline", "workload": "w",
+        "summary": {"peak_gflops": 5000.0, "bandwidth_gb_s": 200.0, "points": [point]}})
+    text = report.build(tmp_path, charts=False)
+    assert "| stage-01 | 1 | 128 | 1.20 | 1.20 | 1.0 | memory | 6.0 | 40.0 | 15 | - |" in text
+    assert "5000 GFLOP/s and 200 GB/s" in text
