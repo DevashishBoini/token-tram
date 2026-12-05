@@ -39,6 +39,13 @@ def test_short_or_failed_output_invalidates_a_run_but_a_departure_does_not():
         metrics.verify([record([], max_tokens=2, finished="error")])
 
 
+def test_rate_kept_is_reported_only_when_requests_arrive_over_time():
+    at_once = metrics.summarize([record([1.0, 2.0])], duration=2.0)
+    assert "rate_kept_percent" not in at_once
+    spread = [record([1.0, 2.0]), record([9.0, 10.0], arrival=8.0)]
+    assert metrics.summarize(spread, duration=10.0)["rate_kept_percent"] == pytest.approx(80.0)
+
+
 def test_workloads_are_seeded_and_hashed():
     a = datasets.random_dataset(5, 32, 8, 0.5, seed=1, vocab_size=5000)
     assert a == datasets.random_dataset(5, 32, 8, 0.5, seed=1, vocab_size=5000)
@@ -50,7 +57,8 @@ def test_workloads_are_seeded_and_hashed():
 
 def shared_args(**overrides):
     values = dict(dataset="shared-prefix", num_prompts=6, prefix_len=32, input_len=8, output_len=3,
-                  range_ratio=0.0, seed=0, cold=False, num_warmups=2, repeats=1, label="t", model="m")
+                  range_ratio=0.0, seed=0, cold=False, num_warmups=2, repeats=1, label="t", model="m",
+                  output_range=None, long_fraction=0.0, long_input_len=64, prefix_groups=1)
     return argparse.Namespace(**{**values, **overrides})
 
 
@@ -80,6 +88,42 @@ def test_warm_runs_keep_the_cache_and_cold_runs_empty_it(monkeypatch, cold, kept
     result = load.run_load(shared_args(cold=cold), "throughput", lambda requests: requests, {})
     assert Recording.resets == [False, kept]  # empty before warmup; then kept or emptied
     assert result["workload"].endswith(suffix) and result["summary"]["prefix_hit_percent"] == 50.0
+
+
+def test_one_group_and_no_long_prompts_leave_a_workload_unchanged():
+    plain = datasets.from_args(shared_args(dataset="random"), 5000, seed=0)
+    assert plain == datasets.random_dataset(6, 8, 3, 0.0, seed=0, vocab_size=5000)
+    assert datasets.from_args(shared_args(), 5000, seed=0) == \
+        datasets.shared_prefix_dataset(6, 32, 8, 3, 0.0, seed=0, vocab_size=5000)
+
+
+def test_long_prompts_and_output_range():
+    args = shared_args(dataset="random", num_prompts=40, long_fraction=0.1, output_range=[2, 9])
+    requests = datasets.from_args(args, 5000, seed=0)
+    assert sorted(len(r.prompt_ids) for r in requests) == [8] * 36 + [64] * 4
+    assert {r.max_tokens for r in requests} <= set(range(2, 10)) and len({r.max_tokens for r in requests}) > 3
+
+
+def test_prefix_groups_are_shared_and_warmup_covers_each():
+    args = shared_args(num_prompts=60, prefix_groups=4)
+    measured = {tuple(r.prompt_ids[:32]) for r in datasets.from_args(args, 5000, seed=0)}
+    warmup = {tuple(r.prompt_ids[:32]) for r in datasets.warmup_from_args(args, 5000, seed=0, count=4)}
+    assert len(measured) == 4 and warmup == measured
+    with pytest.raises(ValueError):
+        load.run_load(shared_args(prefix_groups=8), "throughput", lambda requests: requests, {})
+
+
+def test_long_and_short_requests_are_also_summarized_apart():
+    long = RequestRecord(1, 100, 2, 0.0, token_times=[5.0, 6.0], finished="length")
+    summary = metrics.summarize([record([1.0, 1.5]), long], 6.0, long_from=100)
+    assert summary["short"]["ttft_ms"]["p50"] == pytest.approx(1000) and summary["long"]["ttft_ms"]["p50"] == pytest.approx(5000)
+
+
+def test_report_draws_the_shared_prefix_table(tmp_path):
+    metrics.save_json(tmp_path / "stage-06" / "prefix-75.json", {
+        "label": "stage-06", "name": "prefix-75", "mode": "serve", "workload": "w-warm",
+        "summary": {"ttft_ms": {"p50": 40.0}, "prefix_hit_percent": 74.0}})
+    assert "| 75 | 40.0 (74.0) |" in report.build(tmp_path, charts=False)
 
 
 def test_arrivals_average_the_rate():
@@ -139,6 +183,17 @@ def test_report_shows_change_and_never_mixes_workloads(tmp_path):
     assert "150.0 (+50%)" in text
     assert text.count("## throughput") == 2 and "900.0 (" not in text
     json.loads((tmp_path / "rung-00" / "throughput.json").read_text())
+
+
+def test_report_shows_percentiles_and_marks_a_saturated_run(tmp_path):
+    for label, p50, kept in (("stage-00", 200.0, 50.0), ("stage-01", 100.0, 98.0)):
+        metrics.save_json(tmp_path / label / "serve.json", {
+            "label": label, "name": "serve", "mode": "serve", "workload": "w",
+            "summary": {"ttft_ms": {"p50": p50, "p90": 300.0, "p99": None}, "rate_kept_percent": kept}})
+    text = report.build(tmp_path, charts=False)
+    assert "| stage-00 | 200.0 / 300.0 / - | 50 **saturated** |" in text
+    assert "| stage-01 | 100.0 / 300.0 / - (-50%) | 98 |" in text
+    assert "prefix hit" not in text  # no run has it
 
 
 def test_report_lines_up_decode_step_by_prompt_length(tmp_path):

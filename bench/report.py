@@ -8,28 +8,34 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
-# (column title, path into "summary", True if higher is better)
+from bench.metrics import PERCENTILES, SATURATED_BELOW_PERCENT
+
+# (column title, path into "summary"). A path to a distribution is shown as p50 / p90 / p99.
 COLUMNS = {
-    "serve": [("TTFT p50", "ttft_ms.p50", False), ("TTFT p99", "ttft_ms.p99", False),
-              ("TPOT p50", "tpot_ms.p50", False), ("ITL p99", "itl_ms.p99", False),
-              ("E2E p50", "e2el_ms.p50", False), ("out tok/s", "output_throughput", True),
-              ("prefix hit %", "prefix_hit_percent", True)],
-    "throughput": [("req/s", "request_throughput", True), ("out tok/s", "output_throughput", True),
-                   ("total tok/s", "total_token_throughput", True), ("E2E p50", "e2el_ms.p50", False),
-                   ("prefix hit %", "prefix_hit_percent", True)],
-    "latency": [("prefill p50", "prefill_ms.p50", False), ("decode step p50", "decode_step_ms.p50", False),
-                ("batch p50", "batch_ms.p50", False)],
-    "coldstart": [("to ready", "process_start_to_ready_ms.p50", False),
-                  ("weights", "weights_load_ms.p50", False), ("engine init", "engine_init_ms.p50", False),
-                  ("1st TTFT", "first_request_ttft_ms.p50", False),
-                  ("2nd TTFT", "second_request_ttft_ms.p50", False)],
+    "serve": [("TTFT ms", "ttft_ms"), ("TPOT ms", "tpot_ms"), ("ITL ms", "itl_ms"), ("E2E ms", "e2el_ms"),
+              ("short ITL ms", "short.itl_ms"), ("long TTFT ms", "long.ttft_ms"),
+              ("out tok/s", "output_throughput"), ("rate kept %", "rate_kept_percent"),
+              ("shared %", "shared_percent"), ("prefix hit %", "prefix_hit_percent"),
+              ("preemptions", "engine.preemptions"), ("decode batch", "engine.avg_decode_batch"),
+              ("wasted tok", "wasted_tokens")],
+    "throughput": [("req/s", "request_throughput"), ("out tok/s", "output_throughput"),
+                   ("total tok/s", "total_token_throughput"), ("TTFT ms", "ttft_ms"), ("E2E ms", "e2el_ms"),
+                   ("short ITL ms", "short.itl_ms"), ("long TTFT ms", "long.ttft_ms"),
+                   ("shared %", "shared_percent"), ("prefix hit %", "prefix_hit_percent"),
+                   ("preemptions", "engine.preemptions"), ("decode batch", "engine.avg_decode_batch")],
+    "latency": [("prefill p50", "prefill_ms.p50"), ("decode step p50", "decode_step_ms.p50"),
+                ("batch p50", "batch_ms.p50")],
+    "coldstart": [("to ready", "process_start_to_ready_ms.p50"), ("weights", "weights_load_ms.p50"),
+                  ("engine init", "engine_init_ms.p50"), ("1st TTFT", "first_request_ttft_ms.p50"),
+                  ("2nd TTFT", "second_request_ttft_ms.p50")],
 }
 
 
-def lookup(summary: dict, path: str) -> float | None:
+def lookup(summary: dict, path: str) -> float | dict | None:
     value = summary
     for part in path.split("."):
         if not isinstance(value, dict) or value.get(part) is None:
@@ -47,24 +53,40 @@ def load_results(root: Path) -> dict[tuple[str, str, str], dict[str, dict]]:
     return groups
 
 
-def cell(value: float | None, previous: float | None) -> str:
-    if value is None:
-        return "-"
-    text = f"{value:.1f}"
-    if previous:
+def number(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1f}"
+
+
+def cell(value: float | dict | None, previous: float | dict | None) -> str:
+    if isinstance(value, dict):
+        text = " / ".join(number(value.get(f"p{p}")) for p in PERCENTILES)
+        value, previous = value.get("p50"), (previous or {}).get("p50")
+    else:
+        text = number(value)
+    if value is not None and previous:
         text += f" ({(value - previous) / previous:+.0%})"
     return text
 
 
 def table(mode: str, by_label: dict[str, dict]) -> str:
-    columns = COLUMNS[mode]
-    lines = ["| run | " + " | ".join(c[0] for c in columns) + " |",
+    """One row per label. A column no run has a value for is left out."""
+    rows = {label: {**r["summary"], "engine": r.get("engine", {})} for label, r in by_label.items()}
+    columns = [(title, path) for title, path in COLUMNS[mode]
+               if any(lookup(row, path) is not None for row in rows.values())]
+    lines = ["| run | " + " | ".join(title for title, _ in columns) + " |",
              "|---" * (len(columns) + 1) + "|"]
     previous: dict = {}
-    for label in sorted(by_label):
-        summary = by_label[label]["summary"]
-        values = [cell(lookup(summary, p), lookup(previous, p)) for _, p, _ in columns]
-        lines.append(f"| {label} | " + " | ".join(values) + " |")
+    for label in sorted(rows):
+        summary = rows[label]
+        cells = []
+        for _, path in columns:
+            value = lookup(summary, path)
+            if path == "rate_kept_percent" and value is not None:
+                saturated = value < SATURATED_BELOW_PERCENT
+                cells.append(f"{value:.0f}" + (" **saturated**" if saturated else ""))
+            else:
+                cells.append(cell(value, lookup(previous, path)))
+        lines.append(f"| {label} | " + " | ".join(cells) + " |")
         previous = summary
     return "\n".join(lines)
 
@@ -135,11 +157,59 @@ def context_sweep(groups: dict, root: Path, charts: bool) -> list[str]:
     return section
 
 
+def prefix_sweep(groups: dict, root: Path, charts: bool) -> list[str]:
+    """TTFT and hit rate against the shared part of the prompt, from the serving runs named
+    prefix-<percent shared>, warm cache only."""
+    points: dict[str, dict[int, tuple]] = defaultdict(dict)  # label -> percent -> (TTFT p50, hit %)
+    for (mode, name, workload), by_label in groups.items():
+        found = re.fullmatch(r"prefix-(\d+)", name)
+        if mode != "serve" or not found or not workload.endswith("-warm"):
+            continue
+        for label, result in by_label.items():
+            summary = result["summary"]
+            points[label][int(found[1])] = (lookup(summary, "ttft_ms.p50"), lookup(summary, "prefix_hit_percent"))
+    if not points:
+        return []
+    labels = sorted(points)
+    shares = sorted({n for by_share in points.values() for n in by_share})
+    lines = ["| shared % | " + " | ".join(f"{l}: TTFT p50 ms (hit %)" for l in labels) + " |",
+             "|---" * (len(labels) + 1) + "|"]
+    for n in shares:
+        cells = []
+        for label in labels:
+            ttft, hit = points[label].get(n, (None, None))
+            cells.append(f"{number(ttft)} ({number(hit)})")
+        lines.append(f"| {n} | " + " | ".join(cells) + " |")
+    section = ["", "## Shared prefix: TTFT by shared share", "", "\n".join(lines)]
+    if charts:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots(figsize=(8, 4.5))
+        for label in labels:
+            xs = sorted(points[label])
+            ax.plot(xs, [points[label][n][0] for n in xs], marker="o", label=label)
+        ax.set_title("TTFT p50 against the shared part of the prompt")
+        ax.set_xlabel("shared %")
+        ax.set_ylabel("milliseconds")
+        ax.grid(alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(root / "ttft-by-shared-prefix.png", dpi=150)
+        plt.close(fig)
+        section += ["", "![TTFT by shared prefix](ttft-by-shared-prefix.png)"]
+    return section
+
+
 def build(root: Path, charts: bool = True) -> str:
     sections = ["# Benchmark results", "",
-                "Times are in milliseconds. Brackets show the change against the row above."]
+                "Times are in milliseconds; three values are p50 / p90 / p99. Brackets show the change "
+                "(of p50) against the row above."]
     groups = load_results(root)
     sections += context_sweep(groups, root, charts)
+    sections += prefix_sweep(groups, root, charts)
     for (mode, name, workload), by_label in sorted(groups.items()):
         sections += ["", f"## {name}", "", f"Mode `{mode}`, workload `{workload}`.", "", table(mode, by_label)]
         if not charts:

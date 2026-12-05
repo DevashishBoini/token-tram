@@ -17,6 +17,7 @@ logger = logging.getLogger("bench")
 
 PERCENTILES = (50, 90, 99)
 MIN_SAMPLES_P99 = 100  # below this, p99 is just the largest value or two
+SATURATED_BELOW_PERCENT = 90  # a serving run that keeps up with less of the offered rate than this
 
 
 class InvalidRun(RuntimeError):
@@ -53,7 +54,9 @@ def verify(records: list[RequestRecord]) -> None:
 
 
 def summarize(records: list[RequestRecord], duration: float,
-              slos_ms: dict[str, float] | None = None) -> dict:
+              slos_ms: dict[str, float] | None = None, long_from: int | None = None) -> dict:
+    """long_from: prompts of at least this many tokens are "long", and both kinds are also summarized
+    on their own."""
     complete = [r for r in records if not r.cancelled]
     timed = [r for r in records if r.token_times]
     input_tokens = sum(r.prompt_len for r in records)
@@ -72,6 +75,14 @@ def summarize(records: list[RequestRecord], duration: float,
         "itl_ms": distribution_ms([gap for r in timed for gap in r.itls]),
         "e2el_ms": distribution_ms([r.e2el for r in complete]),
     }
+    last_arrival = max(r.arrival_time for r in records)
+    if last_arrival > 0:  # requests arrived over time: the share of that rate the engine kept up with
+        summary["rate_kept_percent"] = 100 * last_arrival / duration
+    if long_from:
+        for kind, group in (("short", [r for r in timed if r.prompt_len < long_from]),
+                            ("long", [r for r in timed if r.prompt_len >= long_from])):
+            summary[kind] = {"ttft_ms": distribution_ms([r.ttft for r in group]),
+                             "itl_ms": distribution_ms([gap for r in group for gap in r.itls])}
     if slos_ms:
         def good(r: RequestRecord) -> bool:
             measured = {"ttft": r.ttft, "tpot": r.tpot or 0.0, "e2el": r.e2el}

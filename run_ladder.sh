@@ -23,20 +23,18 @@ bench() { # <name> <mode> [args...]
     python -m bench "$mode" --label "$label" --name "$name" "$@" ${extra[@]+"${extra[@]}"} || failed+=("$name")
 }
 
-bench latency          latency
-bench core             throughput --num-prompts 32 --input-len 128 --output-len 64 --range-ratio 0.5
-bench throughput       throughput --range-ratio 0.5
-bench serve-2          serve --range-ratio 0.5 --request-rate 2
-for rate in 1 4 8; do
-    bench "serve-$rate" serve --range-ratio 0.5 --request-rate "$rate"
-done
-bench serve-prefix     serve --dataset shared-prefix --prefix-len 384 --input-len 128 --request-rate 4
-bench serve-prefix-cold serve --dataset shared-prefix --prefix-len 384 --input-len 128 --request-rate 4 --cold
-bench serve-longprompt serve --input-len 1024 --range-ratio 0.9 --request-rate 2 --prefill-token-budget 512
-bench serve-longprompt-alternate serve --input-len 1024 --range-ratio 0.9 --request-rate 2 --prefill-token-budget 512 --schedule alternate
-bench pressure         throughput --range-ratio 0.5 --kv-budget-gib 0.3
-bench serve-cancel     serve --range-ratio 0.5 --request-rate 4 --cancel-ratio 0.2
-bench coldstart        coldstart
+# arrival rates, calibrated once and then frozen
+main_rate=1.0   # the common traffic
+long_rate=0.5   # the mix with long prompts
+prefix_rate=0.5 # the shared-prefix suite
+
+# the loads every stage is compared on: 256 tokens in and 128 out, each varied by half
+load=(--input-len 256 --output-len 128 --range-ratio 0.5)
+bench latency            latency
+bench ladder-throughput  throughput "${load[@]}" --num-prompts 64
+bench ladder-serve-light serve "${load[@]}" --num-prompts 100 --request-rate 0.1 --repeats 1
+bench ladder-serve-main  serve "${load[@]}" --num-prompts 200 --request-rate "$main_rate"
+bench coldstart          coldstart
 
 # how a decode step grows with the length of the sequence: one request at a time
 for len in 128 512 1024 2048 4096; do
@@ -47,6 +45,29 @@ long=(--num-prompts 20 --input-len 1024 --output-len 128 --repeats 1)
 bench long-throughput throughput "${long[@]}" --num-prompts 8
 bench long-serve-low  serve "${long[@]}" --request-rate 0.03
 bench long-serve      serve "${long[@]}" --request-rate 0.07
+
+# one load per optimization
+varied=(--num-prompts 128 --input-len 256 --output-range 16 512)
+bench mixed-lengths throughput "${varied[@]}"
+bench pressure      throughput "${varied[@]}" --kv-budget-gib 0.3 --max-batch 32
+mix=(--num-prompts 128 --input-len 128 --output-len 128 --long-fraction 0.1 --long-input-len 3072)
+bench long-mix           serve "${mix[@]}" --request-rate "$long_rate"
+bench long-mix-alternate serve "${mix[@]}" --request-rate "$long_rate" --schedule alternate
+bench decode-heavy  throughput --num-prompts 64 --input-len 64 --output-len 512
+bench cancel        serve "${load[@]}" --num-prompts 200 --request-rate "$main_rate" --cancel-ratio 0.2 --repeats 1
+
+# shared prefixes: every prompt is 1024 tokens, of which 0 to 960 are shared
+prefix=(--dataset shared-prefix --num-prompts 200 --output-len 64 --request-rate "$prefix_rate" --repeats 1)
+for point in 0:0 25:256 50:512 94:960; do
+    shared=${point#*:}
+    bench "prefix-${point%:*}" serve "${prefix[@]}" --prefix-len "$shared" --input-len $((1024 - shared))
+done
+three_quarters=("${prefix[@]}" --prefix-len 768 --input-len 256)
+bench prefix-75      serve "${three_quarters[@]}" --repeats 3
+bench prefix-75-cold serve "${three_quarters[@]}" --repeats 3 --cold
+for groups in 8 32; do # 32 prefixes are more than the KV cache holds
+    bench "prefix-75-g$groups" serve "${three_quarters[@]}" --prefix-groups "$groups" --num-warmups "$groups"
+done
 
 python -m bench report
 if ((${#failed[@]})); then

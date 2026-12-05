@@ -34,8 +34,8 @@ def run_load(args: argparse.Namespace, mode: str, prepare: Callable[[list[Reques
     if args.cold and not shared:
         raise ValueError("--cold applies to --dataset shared-prefix; other workloads always start empty")
     keep_cache = shared and not args.cold
-    if keep_cache and args.num_warmups < 1:
-        raise ValueError("a warm run needs at least one warmup request; use --cold for none")
+    if keep_cache and args.num_warmups < args.prefix_groups:
+        raise ValueError("a warm run needs a warmup request per prefix group; use --cold for none")
     logger.info("loading %s", args.model)
     eng = engine.from_args(args)
     logger.info("model loaded in %.1f s, engine ready after another %.1f s", eng.load_s, eng.init_s)
@@ -57,8 +57,11 @@ def run_load(args: argparse.Namespace, mode: str, prepare: Callable[[list[Reques
         metrics.verify(records)
         if stats.get("leaked_pages"):
             raise metrics.InvalidRun(f"{stats['leaked_pages']} KV pages are still held after the run")
-        summary = metrics.summarize(records, duration, slos_ms)
-        if shared:
+        summary = metrics.summarize(records, duration, slos_ms,
+                                    long_from=args.long_input_len if args.long_fraction else None)
+        if shared:  # the shared part of all prompt tokens is the most a warm cache can supply
+            prompt_tokens = sum(len(r.prompt_ids) for r in requests)
+            summary["shared_percent"] = 100 * args.prefix_len * len(requests) / prompt_tokens
             summary["prefix_hit_percent"] = 100 * stats.get("prefix_hit_rate", 0.0)
         logger.info("%s: %.1f s, %.0f output tok/s, %d preemptions", label, duration,
                     summary["output_throughput"], stats.get("preemptions", 0))
