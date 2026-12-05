@@ -55,7 +55,9 @@ def load_results(root: Path) -> dict[tuple[str, str, str], dict[str, dict]]:
 
 
 def number(value: float | None) -> str:
-    return "-" if value is None else f"{value:.1f}"
+    if value is None:
+        return "-"
+    return f"{value:.3f}" if 0 < abs(value) < 1 else f"{value:.1f}"
 
 
 def cell(value: float | dict | None, previous: float | dict | None) -> str:
@@ -210,7 +212,7 @@ def roofline_section(groups: dict, root: Path, charts: bool) -> list[str]:
     for (mode, name, workload), by_label in sorted(groups.items()):
         if mode != "roofline":
             continue
-        lines = ["| run | batch | length | GFLOP | GB read | FLOP/byte | limit | floor ms | step ms "
+        lines = ["| run | batch | length | GFLOP | GB read | AI (FLOP/byte) | limit | floor ms | step ms "
                  "| % of ceiling | GPU busy ms |", "|---" * 11 + "|"]
         for label in sorted(by_label):
             for p in by_label[label]["summary"]["points"]:
@@ -220,12 +222,21 @@ def roofline_section(groups: dict, root: Path, charts: bool) -> list[str]:
                     f"| {p['of_ceiling_percent']:.0f} | {number(p['busy_ms'])} |")
         ceilings = ", ".join(f"{label} {r['summary']['peak_gflops']:.0f} GFLOP/s and "
                              f"{r['summary']['bandwidth_gb_s']:.0f} GB/s" for label, r in sorted(by_label.items()))
-        section += ["", f"## {name}", "", f"Measured ceilings: {ceilings}.", "", "\n".join(lines)]
+        peak, bandwidth = median_ceilings(by_label)
+        ridge = (f"Ridge point: {peak / bandwidth:.0f} FLOP/byte. A step with lower arithmetic intensity (AI) "
+                 "is limited by memory, one with higher by compute.")
+        section += ["", f"## {name}", "", f"Measured ceilings: {ceilings}. {ridge}", "", "\n".join(lines)]
         if charts:
             file = f"{name}-{workload}.png"
             roofline_chart(root / file, name, by_label)
             section += ["", f"![roofline]({file})"]
     return section
+
+
+def median_ceilings(by_label: dict[str, dict]) -> tuple[float, float]:
+    """Peak GFLOP/s and bandwidth in GB/s over the stages in one table."""
+    return tuple(statistics.median(r["summary"][key] for r in by_label.values())
+                 for key in ("peak_gflops", "bandwidth_gb_s"))
 
 
 def roofline_chart(path: Path, title: str, by_label: dict[str, dict]) -> None:
@@ -235,8 +246,7 @@ def roofline_chart(path: Path, title: str, by_label: dict[str, dict]) -> None:
     import matplotlib.pyplot as plt
 
     points = [p for r in by_label.values() for p in r["summary"]["points"]]
-    peak = statistics.median(r["summary"]["peak_gflops"] for r in by_label.values())
-    bandwidth = statistics.median(r["summary"]["bandwidth_gb_s"] for r in by_label.values())
+    peak, bandwidth = median_ceilings(by_label)
     low = min(p["intensity"] for p in points) / 2
     high = max(max(p["intensity"] for p in points), peak / bandwidth) * 2
     xs = [low * (high / low) ** (i / 200) for i in range(201)]
@@ -247,10 +257,11 @@ def roofline_chart(path: Path, title: str, by_label: dict[str, dict]) -> None:
         ax.scatter([p["intensity"] for p in own], [p["achieved_gflops"] for p in own], label=label)
         for p in own:
             ax.annotate(f"b{p['batch']}/{p['length']}", (p["intensity"], p["achieved_gflops"]), fontsize=7)
+    ax.axvline(peak / bandwidth, color="gray", linestyle="--", label=f"ridge, AI {peak / bandwidth:.0f}")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_title(f"{title}: decode steps under the GPU's ceilings")
-    ax.set_xlabel("FLOPs per byte read")
+    ax.set_xlabel("arithmetic intensity (FLOPs per byte read)")
     ax.set_ylabel("achieved GFLOP/s")
     ax.grid(alpha=0.3, which="both")
     ax.legend()

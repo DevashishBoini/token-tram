@@ -247,3 +247,5 @@ def test_report_puts_roofline_points_in_a_table(tmp_path):
     text = report.build(tmp_path, charts=False)
     assert "| stage-01 | 1 | 128 | 1.20 | 1.20 | 1.0 | memory | 6.0 | 40.0 | 15 | - |" in text
     assert "5000 GFLOP/s and 200 GB/s" in text
+    assert "AI (FLOP/byte)" in text and "Ridge point: 25 FLOP/byte" in text
+    assert report.number(0.131) == "0.131" and report.number(0.0) == "0.0"
