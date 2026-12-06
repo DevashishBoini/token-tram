@@ -29,15 +29,7 @@ hf download Qwen/Qwen3-0.6B --local-dir weights/Qwen3-0.6B
 
 ## Reference outputs
 
-Run from the repo root:
-
-```bash
-poetry run python reference/make_golden.py   # writes both files below
-```
-
-Two reference files, one per setting, so each test compares against the file for the path it runs:
-- `reference/golden_nocache.json`: Hugging Face with `use_cache=False` (the stage 1 path).
-- `reference/golden_cache.json`: Hugging Face with `use_cache=True` (the stage 4 path).
+The golden tests compare the engine with Hugging Face run on the same machine, with `use_cache=False` (the stage 00 path) and `use_cache=True` (the stage 01 path). The reference is computed at test time, not stored, because bfloat16 near-ties come out differently on different GPUs. `reference/hf_reference.py` builds it from `reference/prompts.json`.
 
 ## Tests
 
