@@ -47,7 +47,7 @@ poetry run python -m bench throughput --label dev         # everything at t=0
 poetry run python -m bench latency --label dev            # one fixed batch
 poetry run python -m bench coldstart --label dev          # fresh processes
 poetry run python -m bench report                         # results/RESULTS.md and charts
-./run_ladder.sh dev                                       # the whole fixed set
+./run_shared.sh dev                                       # the whole fixed set
 ```
 
 - **Variations are flags:** `--dataset shared-prefix`, `--input-len`, `--cancel-ratio`, `--kv-budget-gib`, and the engine flags (`--help` lists them).

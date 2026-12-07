@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# The fixed set of loads every rung is measured with. Usage: ./run_ladder.sh <label> [engine flags...]
+# The fixed set of loads every stage is measured with. Usage: ./run_shared.sh <label> [engine flags...]
 # A run whose JSON already exists is skipped, so a rerun picks up where it stopped.
 # ONLY="name name" runs just those loads, so two stages can take turns on one load.
 set -uo pipefail
 cd "$(dirname "$0")"
-label=${1:?usage: ./run_ladder.sh <label> [engine flags...]}
+label=${1:?usage: ./run_shared.sh <label> [engine flags...]}
 shift
 extra=("$@")
 failed=()
@@ -32,9 +32,9 @@ prefix_rate=1.2 # the shared-prefix suite
 # the loads every stage is compared on: 256 tokens in and 128 out, each varied by half
 load=(--input-len 256 --output-len 128 --range-ratio 0.5)
 bench latency            latency
-bench ladder-throughput  throughput "${load[@]}" --num-prompts 64
-bench ladder-serve-light serve "${load[@]}" --num-prompts 100 --request-rate 0.1 --repeats 1
-bench ladder-serve-main  serve "${load[@]}" --num-prompts 200 --request-rate "$main_rate"
+bench shared-throughput  throughput "${load[@]}" --num-prompts 64
+bench shared-serve-light serve "${load[@]}" --num-prompts 100 --request-rate 0.1 --repeats 1
+bench shared-serve-main  serve "${load[@]}" --num-prompts 200 --request-rate "$main_rate"
 bench coldstart          coldstart
 bench roofline           roofline
 bench roofline-batch     roofline --lengths 256 --batch-sizes 1 2 4 8 16
