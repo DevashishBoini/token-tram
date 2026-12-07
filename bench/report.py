@@ -1,6 +1,6 @@
 """Result files -> RESULTS.md tables and charts.
 
-Rows are labels (rungs), in name order. Only runs of the same workload share a table, so a number is
+Rows are labels (stages), in name order. Only runs of the same workload share a table, so a number is
 never compared with one measured under a different load. The change column is against the row above.
 """
 

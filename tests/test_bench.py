@@ -176,13 +176,13 @@ def write(root, label, workload, tok_per_s):
 
 
 def test_report_shows_change_and_never_mixes_workloads(tmp_path):
-    write(tmp_path, "rung-00", "abc", 100.0)
-    write(tmp_path, "rung-01", "abc", 150.0)
-    write(tmp_path, "rung-02", "zzz", 900.0)
+    write(tmp_path, "stage-00", "abc", 100.0)
+    write(tmp_path, "stage-01", "abc", 150.0)
+    write(tmp_path, "stage-02", "zzz", 900.0)
     text = report.build(tmp_path, charts=False)
     assert "150.0 (+50%)" in text
     assert text.count("## throughput") == 2 and "900.0 (" not in text
-    json.loads((tmp_path / "rung-00" / "throughput.json").read_text())
+    json.loads((tmp_path / "stage-00" / "throughput.json").read_text())
 
 
 def test_report_shows_percentiles_and_marks_a_saturated_run(tmp_path):

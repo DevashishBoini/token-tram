@@ -24,7 +24,7 @@ def main() -> None:
                                   formatter_class=argparse.ArgumentDefaultsHelpFormatter)
         sub.add_argument("--out", type=Path, default=Path("results"))
         if name != "report":
-            sub.add_argument("--label", default="dev", help="what is being measured, e.g. a rung tag")
+            sub.add_argument("--label", default="dev", help="what is being measured, e.g. a stage tag")
             sub.add_argument("--name", default=name, help="what this load is, e.g. serve-shared-prefix")
             sub.add_argument("--seed", type=int, default=0)
         module.add_args(sub)
