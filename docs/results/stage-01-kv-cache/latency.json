@@ -1,0 +1,58 @@
+{
+  "label": "stage-01-kv-cache",
+  "name": "latency",
+  "mode": "latency",
+  "workload": "fc3abae25cb4",
+  "summary": {
+    "prefill_ms": {
+      "n": 10,
+      "mean": 7072.335254300015,
+      "p50": 7035.532562000015,
+      "p90": 7168.8175006000165,
+      "p99": null
+    },
+    "decode_step_ms": {
+      "n": 630,
+      "mean": 15.676284901586957,
+      "p50": 15.291674000025068,
+      "p90": 17.86404559994708,
+      "p99": 21.85220411997307
+    },
+    "batch_ms": {
+      "n": 10,
+      "mean": 8053.8032895000015,
+      "p50": 8030.323452499999,
+      "p90": 8148.188164100043,
+      "p99": null
+    }
+  },
+  "engine": {
+    "peak_memory_bytes": 1271086080
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 3616 MiB, 42.00, 2730 MHz, 74.93 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 3765 MiB, 43.30, 2932 MHz, 108.27 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-09T07:03:18+00:00",
+    "commit": "5605946",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "torch": "2.15.0+cu132"
+  },
+  "config": {
+    "mode": "latency",
+    "out": "results",
+    "label": "stage-01-kv-cache",
+    "name": "latency",
+    "seed": 0,
+    "batch_size": 8,
+    "input_len": 128,
+    "output_len": 64,
+    "iterations": 10,
+    "num_warmups": 3,
+    "model": "weights/Qwen3-0.6B",
+    "device": null
+  }
+}

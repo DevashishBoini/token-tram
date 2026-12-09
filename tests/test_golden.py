@@ -25,7 +25,7 @@ def model():
 
 @pytest.fixture(scope="module")
 def expected():
-    return hf_reference.greedy_outputs(DEVICE, MAX_NEW_TOKENS, use_cache=False)
+    return hf_reference.greedy_outputs(DEVICE, MAX_NEW_TOKENS, use_cache=True)
 
 
 @pytest.mark.parametrize("prompt", hf_reference.PROMPTS, ids=[p[:30] for p in hf_reference.PROMPTS])
