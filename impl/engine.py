@@ -1,5 +1,5 @@
-"""Stage 00, naive: one request at a time, first come first served, and every step runs the model
-over the whole sequence so far.
+"""Stage 01, KV cache: one request at a time, first come first served. The first step runs the model
+over the prompt and each later step over the one new token, with the earlier keys and values cached.
 
 A caller adds requests, calls step() until nothing is left, and handles the events each step
 returns. This interface stays the same at every later stage.
@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 
+from impl.kv_cache import KVCache
 from impl.sampling import sample_token
 
 
@@ -42,6 +43,7 @@ class Event:
 class _Running:
     request: Request
     generator: torch.Generator
+    cache: KVCache | None = None  # made when the request starts
     generated: list[int] = field(default_factory=list)
 
 
@@ -101,8 +103,11 @@ class Engine:
 
     def _generate_one(self, job: _Running) -> None:
         request = job.request
-        ids = torch.tensor([request.input_ids + job.generated], device=self.device)
-        logits = self.model(ids, logits_to_keep=1)[0, -1]
+        if job.cache is None:  # reserved for the longest the sequence can get
+            job.cache = self.model.new_cache(len(request.input_ids) + request.max_new_tokens)
+        new = job.generated[-1:] or request.input_ids  # what the cache doesn't hold yet
+        ids = torch.tensor([new], device=self.device)
+        logits = self.model(ids, logits_to_keep=1, cache=job.cache)[0, -1]
         token = sample_token(logits, temperature=request.temperature, top_k=request.top_k,
                              top_p=request.top_p, generator=job.generator)
         job.generated.append(token)

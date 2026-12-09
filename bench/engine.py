@@ -52,7 +52,7 @@ class TokenTram:
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size
-        self.model_config, self.kv_cache = model.config, False  # for the roofline's counts
+        self.model_config, self.kv_cache = model.config, True  # for the roofline's counts
         self._uids: dict[str, int] = {}
         self._next = 0
 
