@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from impl.config import ModelConfig
+from impl.kv_cache import Decode, Prefill
 from impl.models.qwen3 import Qwen3ForCausalLM
 
 CFG = ModelConfig(architecture="Qwen3ForCausalLM", vocab_size=50, hidden_size=32, intermediate_size=64,
@@ -18,30 +19,31 @@ def model():
 
 
 @torch.no_grad()
-def test_cached_steps_match_the_full_forward(model):
-    ids = torch.randint(0, CFG.vocab_size, (1, 12))
-    cache = model.new_cache(12)
-    cached = {4: model(ids[:, :5], logits_to_keep=1, cache=cache)[:, -1]}
-    for t in range(5, 12):
-        cached[t] = model(ids[:, t:t + 1], logits_to_keep=1, cache=cache)[:, -1]
-    assert cache.length == 12
-    for t, logits in cached.items():
-        torch.testing.assert_close(logits, model(ids[:, :t + 1], logits_to_keep=1)[:, -1],
-                                   atol=1e-5, rtol=1e-5)
-
-
-def test_a_second_multi_token_input_is_refused(model):
-    cache = model.new_cache(12)
-    ids = torch.zeros(1, 3, dtype=torch.long)
-    model(ids, cache=cache)
-    with pytest.raises(ValueError, match="one token"):
-        model(ids, cache=cache)
+def test_a_padded_batch_decoded_with_the_cache_matches_each_request_alone(model):
+    generator = torch.Generator().manual_seed(2)
+    prompts = [torch.randint(0, CFG.vocab_size, (n,), generator=generator) for n in (3, 7, 5)]
+    cache = model.new_cache(4, 16)
+    ids = torch.zeros(3, 7, dtype=torch.long)
+    for row, p in enumerate(prompts):
+        ids[row, :len(p)] = p
+    last = torch.tensor([2, 6, 4])
+    logits = model(ids, cache=Prefill(cache, 3, 7, "cpu"), last=last)[:, 0]
+    for step in range(5):
+        for row, p in enumerate(prompts):
+            alone = model(p[None])[0, -1]
+            torch.testing.assert_close(logits[row], alone, atol=1e-5, rtol=1e-5)
+        new = logits.argmax(-1)
+        lengths = [len(p) for p in prompts]
+        prompts = [torch.cat([p, new[row:row + 1]]) for row, p in enumerate(prompts)]
+        logits = model(new[:, None], cache=Decode(cache, lengths, "cpu"))[:, -1]
 
 
 def test_a_full_cache_is_refused(model):
     with pytest.raises(ValueError, match="full"):
-        model(torch.zeros(1, 5, dtype=torch.long), cache=model.new_cache(4))
+        Prefill(model.new_cache(1, 4), 1, 5, "cpu")
+    with pytest.raises(ValueError, match="full"):
+        Decode(model.new_cache(1, 4), [4], "cpu")
 
 
 def test_cache_size_counts_only_kv_heads(model):
-    assert model.new_cache(10).nbytes() == 2 * CFG.num_layers * CFG.num_kv_heads * 10 * CFG.head_dim * 4
+    assert model.new_cache(3, 10).nbytes() == 2 * CFG.num_layers * CFG.num_kv_heads * 3 * 10 * CFG.head_dim * 4

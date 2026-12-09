@@ -32,6 +32,8 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("engine")
     group.add_argument("--model", default="weights/Qwen3-0.6B")
     group.add_argument("--device", default=None, help="cuda if available, else cpu")
+    group.add_argument("--max-batch", type=int, default=64, help="requests served together")
+    group.add_argument("--kv-gib", type=float, default=8.0, help="GPU memory for the KV cache")
 
 
 class TokenTram:
@@ -48,7 +50,11 @@ class TokenTram:
         start = time.perf_counter()
         model = load_model(args.model, device=device)
         loaded = time.perf_counter()
-        self.core = Core(model, device, model.config.eos_token_ids)
+        cfg = model.config
+        # what one token costs: K and V, for every layer and KV head; the budget is split over the rows
+        per_token = 2 * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * next(model.parameters()).element_size()
+        row_len = int(args.kv_gib * 2**30) // (per_token * args.max_batch)
+        self.core = Core(model, device, cfg.eos_token_ids, args.max_batch, row_len)
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size

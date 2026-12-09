@@ -1,4 +1,4 @@
-# token-tram · Stage 01: KV cache
+# token-tram · Stage 02: static batching
 
 An LLM inference engine built one stage at a time, each stage adding one technique and measured against the one before. Model: `Qwen/Qwen3-0.6B`.
 
@@ -6,8 +6,8 @@ An LLM inference engine built one stage at a time, each stage adding one techniq
 
 | Section | What is in it |
 |---|---|
-| [What changed and why](#what-changed-and-why) | The KV cache, and the reason for each change |
-| [Stage 01 against stage 00](#stage-01-against-stage-00) | The comparison in short |
+| [What changed and why](#what-changed-and-why) | Batches of requests, and the reason for each change |
+| [Stage 02 against stage 01](#stage-02-against-stage-01) | The comparison in short |
 | [Full results](#full-results) | All tables and roofline |
 | [Run it](#run-it) | Setup, tests, benchmarks |
 | [Loads and metrics](#loads-and-metrics) | What is sent and what is measured |
@@ -19,37 +19,39 @@ An LLM inference engine built one stage at a time, each stage adding one techniq
 
 | What changed | Why |
 |---|---|
-| The keys and values of every earlier token are kept (`impl/kv_cache.py`) | Stage 00 recomputed them for every output token, so each token cost more than the last |
-| After the prompt, each step runs the model on one new token | The earlier tokens are already in the cache, so a decode step's work drops from up to 5,555 GFLOP to about 2 |
-| One contiguous buffer per request, reserved for prompt plus maximum output | Nothing is reallocated while decoding. A request that stops early leaves part of it unused |
-| Only the key-value heads are stored | About 112 KiB per token, instead of one copy for every query head |
-| Only the first input gets a causal mask | A later input is a single token, which may attend to everything before it |
+| Up to 64 requests run together as a batch (`impl/engine.py`) | A step costs about the same for one sequence as for many, so every request added to a step is nearly free |
+| The cache has one row per request, all allocated up front (`KVCache(rows, …)`) | The rows are fixed in size, so a batch needs no memory management. 8 GiB split over 64 rows is about 1,170 tokens each |
+| The batch is prefilled in one pass, prompts right-padded to the longest, with a causal mask | One pass instead of one per prompt |
+| A decode step runs every row, with a mask only when the lengths differ | Rows of different lengths share one step, and a batch of equal lengths pays for no mask |
+| A finished row keeps computing with a dummy input until the whole batch ends | Static batching: nobody joins or leaves while the batch runs, so the batch's shape never changes |
+| The cache is zero-filled, not left uninitialised | Unused cells are masked out, but a stray NaN there would still leak through the mask into every row |
+| One argmax over the batch picks all greedy tokens | One transfer to the CPU per step instead of one per row |
 
-**Not changed:** requests are still served one at a time, so a request waits for every request ahead of it.
+**Not changed:** a request that arrives while a batch is running waits for the whole batch to finish, and a request longer than one cache row (about 1,170 tokens) is refused.
 
 ---
 
-## Stage 01 against stage 00
+## Stage 02 against stage 01
 
-One request at a time (batch of 1), p50 of 5 runs.
-
-| Input tokens | Output tokens | Prefill, 00 → 01 | Decode, 00 → 01 | Whole request, 00 → 01 |
-|---|---|---|---|---|
-| 128 | 64 | 15.3 → 17.4 ms | 15.2 → 15.9 ms | 0.99 → 1.07 s |
-| 512 | 64 | 17.9 → 18.1 ms | 19.6 → 15.4 ms | 1.27 → 1.03 s |
-| 1,024 | 64 | 27.3 → 26.5 ms | 28.0 → 14.8 ms | 1.79 → 0.99 s |
-| 2,048 | 64 | 50.1 → 48.8 ms | 51.7 → 15.5 ms | 3.28 → 1.04 s |
-| 4,096 | 64 | 108.9 → 114.3 ms | 114.9 → 15.2 ms | 7.28 → 1.08 s |
-
-| Capacity, all requests at once | Stage 00 | Stage 01 | Change |
+| Capacity, all requests at once | Stage 01 | Stage 02 | Change |
 |---|---|---|---|
-| Common traffic (256 in, 128 out, each ±50%) | 0.46 req/s | 0.51 req/s | same |
-| Long prompts (1,024 in, 128 out) | 0.27 req/s | 0.51 req/s | 1.9× |
+| Common traffic (256 in, 128 out, each ±50%) | 0.51 req/s | 8.63 req/s | 17× |
+| Long prompts (1,024 in, 128 out) | 0.51 req/s | 10.47 req/s | 21× |
+| Mixed lengths (512 in, 256 out, each ±50%) | 0.24 req/s | 2.78 req/s | 12× |
 
-- **Decode is now flat** at about 15 ms at every length: 7.6× faster at 4,096 tokens.
-- **Prefill is unchanged:** the cache has nothing to reuse on the first pass.
-- **Short requests gain little:** at 128 tokens a step costs about 16 ms in both stages, because the CPU launching work hides the saved GPU work. The gain shows from about 512 tokens (1.3×).
-- **The main rate (3.5 req/s) is still saturated** in both stages (14% and 15% of the planned rate kept). Batching is the next stage's job.
+Median wait for a first token (TTFT) and for the whole request, serving at a rate:
+
+| Load | Stage 01: TTFT, whole request | Stage 02: TTFT, whole request | Rate kept, 01 → 02 |
+|---|---|---|---|
+| `shared-serve-light` (0.4/s) | 1.32 s, 3.27 s | 456 ms, 2.80 s | 99% → 99% |
+| `shared-serve-main` (3.5/s) | 153.3 s, 155.5 s | 1.83 s, 4.19 s | 15% → 90% |
+
+- **Batching gives the throughput:** 17× on common traffic and 21× on long prompts. On `long-serve-over` a token takes 16.2 ms per request against 15.5 ms in stage 01, so every extra request in the batch is nearly free.
+- **Mixed lengths:** with requests of 256 to 768 tokens in and 128 to 384 out, stage 02 does 2.78 requests per second against 0.24 in stage 01 (12×), but a short request waits for the longest in its batch: at 2.5 requests per second the median first token takes 6.84 s and only 80% of the planned rate is kept.
+- **A single request is unchanged:** one decode step is about 15 ms, as in stage 01.
+- **The main rate is now served:** at 3.5 requests per second the first token arrives after 1.83 s instead of 153.3 s.
+- **The cost is waiting for the batch:** a request arriving mid-batch waits for it to end, so even at 0.4 requests per second the first token takes 456 ms (p90 2.14 s), and a short request in a batch lasts as long as the longest.
+- **It runs out at 8 requests per second** (87% of the planned rate kept, first token 2.96 s). Letting requests in and out of the batch is the next stage's job.
 
 ---
 
@@ -70,29 +72,33 @@ Click a section below to expand it.
 <details>
 <summary>One request, by prompt length</summary>
 
-| Prompt tokens | First token, 00 → 01 | Each later token, 00 → 01 | Whole request, 00 → 01 |
+| Prompt tokens | First token, 01 → 02 | Each later token, 01 → 02 | Whole request, 01 → 02 |
 |---|---|---|---|
-| 128 | 15.3 → 17.4 ms | 15.2 → 15.9 ms | 0.99 → 1.07 s |
-| 512 | 17.9 → 18.1 ms | 19.6 → 15.4 ms | 1.27 → 1.03 s |
-| 1,024 | 27.3 → 26.5 ms | 28.0 → 14.8 ms | 1.79 → 0.99 s |
-| 2,048 | 50.1 → 48.8 ms | 51.7 → 15.5 ms | 3.28 → 1.04 s |
-| 4,096 | 108.9 → 114.3 ms | 114.9 → 15.2 ms | 7.28 → 1.08 s |
+| 128 | 17.4 → 15.8 ms | 15.9 → 15.0 ms | 1.07 → 0.99 s |
+| 512 | 18.1 → 18.7 ms | 15.4 → 15.3 ms | 1.03 → 1.01 s |
+| 1,024 | 26.5 → 26.6 ms | 14.8 → 14.8 ms | 0.99 → 0.98 s |
+| 2,048 | 48.8 → 52.3 ms | 15.5 → 15.3 ms | 1.04 → 1.05 s |
+| 4,096 | 114.3 → 113.3 ms | 15.2 → 15.9 ms | 1.08 → 1.14 s |
 
 </details>
 
 <details>
 <summary>All requests at once</summary>
 
-| Load | Measure | Stage 00 | Stage 01 | Change |
+| Load | Measure | Stage 01 | Stage 02 | Change |
 |---|---|---|---|---|
-| `shared-throughput` | Requests/s | 0.46 | 0.51 | same |
-|  | Output tok/s | 59.3 | 65.6 | same |
-|  | TTFT p50 | 132.5 s | 120.4 s | same |
-|  | E2E p50 | 135.2 s | 123.0 s | same |
-| `long-throughput` | Requests/s | 0.27 | 0.51 | 1.9× |
-|  | Output tok/s | 34.4 | 65.3 | 1.9× |
-|  | TTFT p50 | 184.4 s | 97.5 s | 1.9× better |
-|  | E2E p50 | 188.2 s | 99.4 s | 1.9× better |
+| `shared-throughput` | Requests/s | 0.51 | 8.63 | 17× |
+|  | Output tok/s | 65.6 | 1,103.2 | 17× |
+|  | TTFT p50 | 120.4 s | 4.40 s | 27× better |
+|  | E2E p50 | 123.0 s | 8.94 s | 14× better |
+| `long-throughput` | Requests/s | 0.51 | 10.47 | 21× |
+|  | Output tok/s | 65.3 | 1,339.7 | 21× |
+|  | TTFT p50 | 97.5 s | 1.72 s | 57× better |
+|  | E2E p50 | 99.4 s | 5.59 s | 18× better |
+| `mixed-throughput` | Requests/s | 0.24 | 2.78 | 12× |
+|  | Output tok/s | 60.6 | 714.0 | 12× |
+|  | TTFT p50 | 419.6 s | 21.6 s | 19× better |
+|  | E2E p50 | 424.3 s | 35.6 s | 12× better |
 
 </details>
 
@@ -101,42 +107,45 @@ Click a section below to expand it.
 
 | Load | Stage | Rate kept | TTFT | TPOT | ITL | E2E |
 |---|---|---|---|---|---|---|
-| `shared-serve-light` (0.4/s) | 00 | 98% | 2.0 / 7.0 / 13.0 s | 16.7 / 17.7 / 18.1 ms | 16.8 / 18.6 / 22.0 ms | 4.2 / 8.9 / 15.8 s |
-|  | 01 | 99% | 1.3 / 4.7 / 10.9 s | 15.2 / 15.9 / 16.3 ms | 14.8 / 17.6 / 21.2 ms | 3.3 / 6.9 / 13.4 s |
-| `shared-serve-main` (3.5/s) | 00 | 14%, saturated | 176.5 / 332.8 / 366.2 s | 16.8 / 17.6 / 17.8 ms | 16.8 / 18.6 / 22.0 ms | 179.0 / 334.5 / 369.0 s |
-|  | 01 | 15%, saturated | 153.3 / 290.6 / 320.7 s | 15.0 / 15.4 / 15.7 ms | 14.6 / 17.1 / 20.9 ms | 155.5 / 292.0 / 323.3 s |
-| `long-serve` (0.22/s) | 00 | 99% | 1.0 / 5.3 / 9.6 s | 29.1 / 29.4 / 29.6 ms | 28.9 / 30.8 / 32.6 ms | 4.7 / 9.0 / 13.3 s |
-|  | 01 | 100% | 0.05 / 1.21 / 1.93 s | 14.8 / 15.8 / 17.2 ms | 14.5 / 17.3 / 21.0 ms | 2.0 / 3.3 / 3.8 s |
-| `long-serve-over` (0.45/s) | 00 | 69%, saturated | 65.2 / 115.4 / 119.8 s | 30.3 / 30.5 / 30.6 ms | 30.2 / 32.2 / 34.1 ms | 69.0 / 119.2 / 123.6 s |
-|  | 01 | 99% | 0.96 / 3.66 / 7.76 s | 15.5 / 16.3 / 16.7 ms | 15.3 / 17.9 / 21.6 ms | 2.9 / 5.7 / 9.8 s |
+| `shared-serve-light` (0.4/s) | 01 | 99% | 1.3 / 4.7 / 10.9 s | 15.2 / 15.9 / 16.3 ms | 14.8 / 17.6 / 21.2 ms | 3.3 / 6.9 / 13.4 s |
+|  | 02 | 99% | 0.46 / 2.14 / 2.84 s | 16.1 / 18.2 / 22.2 ms | 16.0 / 19.6 / 25.1 ms | 2.8 / 4.4 / 5.4 s |
+| `shared-serve-main` (3.5/s) | 01 | 15%, saturated | 153.3 / 290.6 / 320.7 s | 15.0 / 15.4 / 15.7 ms | 14.6 / 17.1 / 20.9 ms | 155.5 / 292.0 / 323.3 s |
+|  | 02 | 90% | 1.8 / 3.3 / 3.7 s | 18.7 / 19.5 / 19.8 ms | 18.6 / 20.4 / 23.7 ms | 4.2 / 5.9 / 7.1 s |
+| `shared-serve-stress` (8/s) | 02 | 87%, saturated | 3.0 / 5.4 / 6.4 s | 28.3 / 31.2 / 32.5 ms | 28.2 / 31.9 / 36.2 ms | 6.3 / 9.4 / 11.0 s |
+| `long-serve` (0.22/s) | 01 | 100% | 0.05 / 1.21 / 1.93 s | 14.8 / 15.8 / 17.2 ms | 14.5 / 17.3 / 21.0 ms | 2.0 / 3.3 / 3.8 s |
+|  | 02 | 100% | 0.05 / 1.07 / 1.90 s | 15.2 / 16.1 / 16.4 ms | 14.9 / 17.7 / 21.2 ms | 2.1 / 3.0 / 3.9 s |
+| `long-serve-over` (0.45/s) | 01 | 99% | 0.96 / 3.66 / 7.76 s | 15.5 / 16.3 / 16.7 ms | 15.3 / 17.9 / 21.6 ms | 2.9 / 5.7 / 9.8 s |
+|  | 02 | 99% | 0.37 / 1.59 / 1.99 s | 16.2 / 16.7 / 16.8 ms | 15.7 / 18.5 / 21.9 ms | 2.4 / 3.6 / 4.1 s |
+| `mixed-serve` (2.5/s) | 02 | 80%, saturated | 6.8 / 12.5 / 15.3 s | 33.7 / 39.1 / 39.7 ms | 34.0 / 40.3 / 43.8 ms | 15.2 / 23.4 / 26.4 s |
+| `mixed-serve-over` (3.3/s) | 02 | 70%, saturated | 8.9 / 16.8 / 20.6 s | 39.9 / 48.2 / 49.6 ms | 40.2 / 49.1 / 53.8 ms | 19.5 / 29.0 / 34.5 s |
 
 </details>
 
 <details>
 <summary>Fixed batch and cold start</summary>
 
-| Measure (p50) | Stage 00 | Stage 01 |
+| Measure (p50) | Stage 01 | Stage 02 |
 |---|---|---|
-| `latency` prefill, until all 8 have a first token | 7.39 s | 7.04 s |
-| `latency` decode step (batch of 8) | 15.8 ms | 15.3 ms |
-| `latency` whole batch | 8.44 s | 8.03 s |
-| Cold start to ready | 2.6 s | 2.7 s |
-| First request TTFT | 0.65 s | 0.57 s |
+| `latency` prefill, until all 8 have a first token | 7.04 s | 25 ms |
+| `latency` decode step (batch of 8) | 15.3 ms | 15.7 ms |
+| `latency` whole batch | 8.03 s | 1.04 s |
+| Cold start to ready | 2.7 s | 2.6 s |
+| First request TTFT | 0.57 s | 0.65 s |
 
 </details>
 
 <details>
 <summary>Roofline and reading</summary>
 
-Measured ceilings: about 90,689 GFLOP/s (bfloat16 matmul) and 725 GB/s. Arithmetic intensity (AI) is FLOPs per byte read; the ridge point is 125, below which a step is limited by memory and above which by compute.
+Measured ceilings: about 97,480 GFLOP/s (bfloat16 matmul) and 734 GB/s; the ridge point is 133 FLOP/byte. The roofline load runs one request alone, so this is the step of a batch of 1 (`--max-batch 1`).
 
-| Length | AI, 00 → 01 | Limit, 00 → 01 | Floor, 00 → 01 | Step (mean), 00 → 01 | Of ceiling, 00 → 01 | GPU busy, 00 → 01 |
+| Length | AI, 01 → 02 | Limit, 01 → 02 | Floor, 01 → 02 | Step (mean), 01 → 02 | Of ceiling, 01 → 02 | GPU busy, 01 → 02 |
 |---|---|---|---|---|---|---|
-| 128 | 106 → 1.0 | memory → memory | 1.6 → 1.7 ms | 16.3 → 15.9 ms | 10 → 11% | 6.1 → 3.6 ms |
-| 512 | 414 → 1.0 | compute → memory | 5.2 → 1.7 ms | 19.8 → 18.3 ms | 26 → 9% | 12.3 → 3.7 ms |
-| 1,024 | 869 → 1.1 | compute → memory | 10.9 → 1.8 ms | 27.8 → 17.7 ms | 39 → 10% | 21.5 → 3.9 ms |
-| 2,048 | 1,931 → 1.2 | compute → memory | 24.2 → 2.0 ms | 51.2 → 16.9 ms | 47 → 12% | 46.1 → 4.1 ms |
-| 4,096 | 4,660 → 1.3 | compute → memory | 58.5 → 2.3 ms | 114.6 → 17.2 ms | 51 → 13% | 110.5 → 4.2 ms |
+| 128 | 1 → 1.0 | memory → memory | 1.7 → 1.6 ms | 15.9 → 16.4 ms | 11 → 10% | 3.6 → 3.5 ms |
+| 512 | 1 → 1.0 | memory → memory | 1.7 → 1.7 ms | 18.3 → 20.6 ms | 9 → 8% | 3.7 → 3.8 ms |
+| 1,024 | 1 → 1.1 | memory → memory | 1.8 → 1.8 ms | 17.7 → 19.3 ms | 10 → 9% | 3.9 → 3.7 ms |
+| 2,048 | 1 → 1.2 | memory → memory | 2.0 → 1.9 ms | 16.9 → 17.4 ms | 12 → 11% | 4.1 → 4.1 ms |
+| 4,096 | 1 → 1.3 | memory → memory | 2.3 → 2.3 ms | 17.2 → 18.1 ms | 13 → 12% | 4.2 → 4.5 ms |
 
 ![roofline](docs/results/roofline-c3f71be127df.png)
 
@@ -144,11 +153,9 @@ Measured ceilings: about 90,689 GFLOP/s (bfloat16 matmul) and 725 GB/s. Arithmet
 
 **Reading them**
 
-- A step costs about 16 ms whatever the work, and the GPU is busy for only 4 to 4 ms of it in stage 01. On this fast GPU a step is limited by the CPU launching work, not by the GPU, so the cache's saving shows only once the recomputed work exceeds that fixed cost.
-- That is why the two stages are close on common traffic (256 in, 128 out, so sequences of at most 384 tokens): `shared-throughput` is 0.464 against 0.513 requests per second. The cache pays off on long sequences: 1.9× on 1,024-token prompts, and 7.6× per token at 4,096.
-- The cache moves the step from compute-bound to memory-bound, with an AI of about 1; it then reaches only 9 to 13% of the bandwidth ceiling.
-- At 0.22 requests per second on long prompts the naive engine just keeps up; at 0.45 it falls behind (69% of the rate kept, TTFT 65 s) while the cached engine does not.
-- At the main rate of 3.5 per second both stages keep only about 15% of the planned rate. Requests are still served one at a time, so with many at once the first token waits. Batching is the next stage's job.
+- A step of one request is unchanged from stage 01: about 16 to 21 ms, with the GPU busy for only 3.5 to 4.5 ms. The rest is the CPU launching work.
+- That fixed cost is what batching shares: a step for a full batch costs 16 ms per token under load, so the engine produces 21× the tokens per second of stage 01.
+- The GPU is far from its limits: 1,340 output tokens per second is about 1.6 TFLOP/s of decode work, about 2% of the matmul peak (prefill adds some).
 
 </details>
 
@@ -160,11 +167,11 @@ Measured ceilings: about 90,689 GFLOP/s (bfloat16 matmul) and 725 GB/s. Arithmet
 poetry install
 hf download Qwen/Qwen3-0.6B --local-dir weights/Qwen3-0.6B
 poetry run pytest tests/                      # correctness
-./run_shared.sh stage-01-kv-cache          # all loads, then results/RESULTS.md and charts
+./run_shared.sh stage-02-static-batching   # all loads, then results/RESULTS.md and charts
 poetry run python -m bench latency            # or one mode: latency, throughput, serve, coldstart, roofline
 ```
 
-`tests/test_golden.py` compares the engine with Hugging Face run on the same machine: bfloat16 near-ties come out differently on different GPUs, so the reference is computed at test time, not stored. A benchmark run in which any request produces the wrong number of tokens is rejected. Results go to `results/<label>/`; the report only compares runs of the same workload.
+`tests/test_golden.py` compares the engine with Hugging Face run on the same machine: bfloat16 near-ties come out differently on different GPUs, so the reference is computed at test time, not stored. Batched runs can differ from a single run at such a near-tie too, so the batch test accepts a different token only where the two top scores are nearly equal. A benchmark run in which any request produces the wrong number of tokens is rejected. Results go to `results/<label>/`; the report only compares runs of the same workload.
 
 ---
 
@@ -181,14 +188,20 @@ Prompts are seeded random token ids, decoding is greedy, and every request gener
 | `shared-throughput` | All at once | 128 | 256 / 128, each ±50% | 1 | Capacity on the common traffic |
 | `shared-serve-light` | Random (Poisson), 0.4 per second | 150 | 256 / 128, each ±50% | 1 | How long do users wait under light traffic? |
 | `shared-serve-main` | Poisson, 3.5 per second | 200 | 256 / 128, each ±50% | 1 | The rate every stage is compared at |
+| `shared-serve-stress` | Poisson, 8 per second | 400 | 256 / 128, each ±50% | 1 | What happens beyond the main rate? (stages 02 and later) |
 | `coldstart` | A fresh process | 2 | 128 / 16 | 5 | How slow is start-up? |
 | `roofline` | One request alone | 1 | 128 to 4096 / 22 | 3 timed stretches of 16 steps | How close is a step to the GPU's limits? |
 | `ctx-128` to `ctx-4096` | One request alone | 1 | 128 to 4096 / 64 | 5, after 1 warmup | Does a step slow down as the text grows? |
 | `long-throughput` | All at once | 100 | 1024 / 128 | 1 | Capacity on long prompts |
 | `long-serve` | Poisson, 0.22 per second | 100 | 1024 / 128 | 1 | Waiting time on long prompts |
 | `long-serve-over` | Poisson, 0.45 per second | 100 | 1024 / 128 | 1 | What happens when traffic is too heavy? |
+| `mixed-throughput` | All at once | 200 | 512 / 256, each ±50% | 1 | Capacity when request lengths differ widely (stages 02 and later) |
+| `mixed-serve` | Poisson, 2.5 per second | 200 | 512 / 256, each ±50% | 1 | Waiting time with mixed lengths |
+| `mixed-serve-over` | Poisson, 3.3 per second | 200 | 512 / 256, each ±50% | 1 | A heavier rate: stage 02 is already saturated, stage 03 only just |
 
 Throughput and serving loads send 4 untimed warmup requests before each measured run. With three runs, the median is reported.
+
+From stage 02 the engine is given a batch limit of 64 and 8 GiB of cache (`--max-batch 64 --kv-gib 8`), which is about 1,170 tokens per request. `roofline` and `ctx-*` run one request alone, so they use `--max-batch 1`. A 64-request warmup gave the same numbers as the 4-request one, within the run-to-run spread of about 5%.
 
 </details>
 
