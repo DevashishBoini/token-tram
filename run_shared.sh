@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The fixed set of loads this stage is measured with on the RTX 5070 Ti (16 GB). Usage: ./run_shared.sh <label> [engine flags...]
+# A run whose JSON already exists is skipped, so a rerun picks up where it stopped.
+# ONLY="name name" runs just those loads, so two stages can take turns on one load.
+set -uo pipefail
+cd "$(dirname "$0")"
+label=${1:?usage: ./run_shared.sh <label> [engine flags...]}
+shift
+extra=("$@")
+failed=()
+
+bench() { # <name> <mode> [args...]
+    local name=$1 mode=$2
+    shift 2
+    if [[ -n ${ONLY:-} && " $ONLY " != *" $name "* ]]; then
+        return
+    fi
+    if [[ -f results/$label/$name.json ]]; then
+        echo "== $name: done already"
+        return
+    fi
+    echo "== $name"
+    python -m bench "$mode" --label "$label" --name "$name" "$@" ${extra[@]+"${extra[@]}"} || failed+=("$name")
+}
+
+bench latency latency
+load=(--input-len 256 --output-len 128 --range-ratio 0.5 --repeats 1)
+bench shared-throughput  throughput "${load[@]}" --num-prompts 128
+bench shared-serve-light serve "${load[@]}" --num-prompts 150 --request-rate 0.4
+bench shared-serve-main  serve "${load[@]}" --num-prompts 200 --request-rate 3.5
+bench coldstart coldstart
+bench roofline  roofline
+for len in 128 512 1024 2048 4096; do
+    bench "ctx-$len" latency --batch-size 1 --input-len "$len" --output-len 64 --iterations 5 --num-warmups 1
+done
+long=(--input-len 1024 --output-len 128 --repeats 1)
+bench long-throughput throughput "${long[@]}" --num-prompts 100
+bench long-serve      serve "${long[@]}" --num-prompts 100 --request-rate 0.22
+bench long-serve-over serve "${long[@]}" --num-prompts 100 --request-rate 0.45
+
+python -m bench report
+if ((${#failed[@]})); then
+    echo "failed: ${failed[*]}"
+    exit 1
+fi

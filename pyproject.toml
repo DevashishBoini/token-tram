@@ -1,0 +1,24 @@
+[project]
+name = "token-tram"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "transformers",
+    "matplotlib",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "pyzmq",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.poetry]
+# Application, not a library: install dependencies only, don't package the project.
+package-mode = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]  # lets tests import impl without installing it
+testpaths = ["tests"]
