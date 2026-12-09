@@ -28,10 +28,15 @@ load=(--input-len 256 --output-len 128 --range-ratio 0.5 --repeats 1)
 bench shared-throughput  throughput "${load[@]}" --num-prompts 128
 bench shared-serve-light serve "${load[@]}" --num-prompts 150 --request-rate 0.4
 bench shared-serve-main  serve "${load[@]}" --num-prompts 200 --request-rate 3.5
+bench shared-serve-stress serve "${load[@]}" --num-prompts 400 --request-rate 8
+mixed=(--input-len 512 --output-len 256 --range-ratio 0.5 --repeats 1)
+bench mixed-throughput throughput "${mixed[@]}" --num-prompts 200
+bench mixed-serve      serve "${mixed[@]}" --num-prompts 200 --request-rate 2.5
+bench mixed-serve-over serve "${mixed[@]}" --num-prompts 200 --request-rate 3.3
 bench coldstart coldstart
-bench roofline  roofline
+bench roofline  roofline --max-batch 1  # one long request: the whole KV budget in one row
 for len in 128 512 1024 2048 4096; do
-    bench "ctx-$len" latency --batch-size 1 --input-len "$len" --output-len 64 --iterations 5 --num-warmups 1
+    bench "ctx-$len" latency --batch-size 1 --input-len "$len" --output-len 64 --iterations 5 --num-warmups 1 --max-batch 1
 done
 long=(--input-len 1024 --output-len 128 --repeats 1)
 bench long-throughput throughput "${long[@]}" --num-prompts 100

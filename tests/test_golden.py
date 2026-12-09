@@ -12,6 +12,7 @@ from reference import hf_reference
 
 MODEL_DIR = Path("weights/Qwen3-0.6B")
 MAX_NEW_TOKENS = 128
+NEAR_TIE = 0.25  # logit gap: two steps of bfloat16 at these magnitudes
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 pytestmark = pytest.mark.skipif(
@@ -36,3 +37,25 @@ def test_greedy_matches_hugging_face(model, expected, prompt):
     while engine.has_unfinished():
         out += [e.token for e in engine.step() if e.kind == "token"]
     assert out == expected[prompt]
+
+
+def test_a_batch_of_different_lengths_matches_hugging_face(model, expected):
+    engine = Engine(model, DEVICE, model.config.eos_token_ids, max_batch=len(hf_reference.PROMPTS))
+    for i, prompt in enumerate(hf_reference.PROMPTS):
+        engine.add_request(Request(str(i), hf_reference.prompt_ids(prompt), MAX_NEW_TOKENS))
+    out = {str(i): [] for i in range(len(hf_reference.PROMPTS))}
+    while engine.has_unfinished():
+        for e in engine.step():
+            if e.kind == "token":
+                out[e.uid].append(e.token)
+    for i, prompt in enumerate(hf_reference.PROMPTS):
+        got, want = out[str(i)], expected[prompt]
+        at = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), None)
+        if at is None:
+            assert len(got) == len(want)
+            continue
+        # a batched bfloat16 pass can break a near-tie the other way; anything else is a bug
+        ids = torch.tensor([hf_reference.prompt_ids(prompt) + want[:at]], device=DEVICE)
+        with torch.inference_mode():
+            logits = model(ids, logits_to_keep=1)[0, -1].float()
+        assert logits.max() - logits[got[at]] <= NEAR_TIE and logits.max() - logits[want[at]] <= NEAR_TIE

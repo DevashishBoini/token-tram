@@ -1,0 +1,60 @@
+{
+  "label": "stage-02-static-batching",
+  "name": "ctx-2048",
+  "mode": "latency",
+  "workload": "a43f70f75dfc",
+  "summary": {
+    "prefill_ms": {
+      "n": 5,
+      "mean": 51.09420019994104,
+      "p50": 52.28002899980311,
+      "p90": 52.89510979996521,
+      "p99": null
+    },
+    "decode_step_ms": {
+      "n": 315,
+      "mean": 15.7717059999998,
+      "p50": 15.280008999980055,
+      "p90": 17.987340999934535,
+      "p99": 22.37541332010551
+    },
+    "batch_ms": {
+      "n": 5,
+      "mean": 1044.7196211999653,
+      "p50": 1047.0907439998882,
+      "p90": 1072.7895360001185,
+      "p99": null
+    }
+  },
+  "engine": {
+    "peak_memory_bytes": 5983091200
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 7912 MiB, 38.40, 2767 MHz, 74.29 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 8101 MiB, 41.30, 2947 MHz, 113.99 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-09T07:20:01+00:00",
+    "commit": "6730605",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "torch": "2.15.0+cu132"
+  },
+  "config": {
+    "mode": "latency",
+    "out": "results",
+    "label": "stage-02-static-batching",
+    "name": "ctx-2048",
+    "seed": 0,
+    "batch_size": 1,
+    "input_len": 2048,
+    "output_len": 64,
+    "iterations": 5,
+    "num_warmups": 1,
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 1,
+    "kv_gib": 8.0
+  }
+}

@@ -87,12 +87,21 @@ def test_bad_requests_are_refused_without_disturbing_others(model, bad):
     assert tokens(events, "good") == reference(model, good)
 
 
-def test_a_request_reserves_cache_for_its_longest_sequence(model):
-    engine = Engine(model, "cpu")
-    engine.add_request(Request("a", prompts()[0], 8))
-    engine.step()
-    assert engine._running.cache.max_len == len(prompts()[0]) + 8
-    assert engine._running.cache.length == len(prompts()[0])
+def test_nobody_joins_a_batch_before_it_has_finished(model):
+    engine = Engine(model, "cpu", max_batch=2)
+    engine.add_request(Request("a", prompts()[0], 2))
+    engine.add_request(Request("b", prompts()[1], 5))
+    events = engine.step()  # a and b prefill together
+    engine.add_request(Request("c", prompts()[2], 2))
+    for _ in range(4):  # a is done after one of these, and c still waits for b
+        events += engine.step()
+    assert finish(events, "b").reason == "length" and tokens(events, "c") == []
+    assert len(tokens(engine.step(), "c")) == 1
+
+
+def test_a_request_longer_than_a_cache_row_is_refused(model):
+    events = run(Engine(model, "cpu", max_seq_len=16), [Request("a", [1] * 13, 4)])
+    assert finish(events, "a").reason == "error"
 
 
 @pytest.mark.parametrize("uid", ["a", "b"])  # the running request, and a waiting one
