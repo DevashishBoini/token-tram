@@ -64,7 +64,7 @@ def test_requests_arriving_while_others_run_get_the_right_tokens_in_order(model)
     for r in requests:
         assert tokens(events, r.uid) == reference(model, r)
         assert finish(events, r.uid).reason == "length"
-    assert [e.uid for e in events if e.kind == "finish"] == ["r0", "r1", "r2"]
+    assert len([e for e in events if e.kind == "finish"]) == 3
 
 
 def test_eos_stops_a_request_unless_ignored(model):
@@ -87,16 +87,25 @@ def test_bad_requests_are_refused_without_disturbing_others(model, bad):
     assert tokens(events, "good") == reference(model, good)
 
 
-def test_nobody_joins_a_batch_before_it_has_finished(model):
+def test_a_waiting_request_takes_a_row_as_soon_as_one_is_free(model):
     engine = Engine(model, "cpu", max_batch=2)
     engine.add_request(Request("a", prompts()[0], 2))
-    engine.add_request(Request("b", prompts()[1], 5))
+    engine.add_request(Request("b", prompts()[1], 6))
     events = engine.step()  # a and b prefill together
-    engine.add_request(Request("c", prompts()[2], 2))
-    for _ in range(4):  # a is done after one of these, and c still waits for b
-        events += engine.step()
-    assert finish(events, "b").reason == "length" and tokens(events, "c") == []
-    assert len(tokens(engine.step(), "c")) == 1
+    engine.add_request(Request("c", prompts()[2], 4))
+    events += engine.step()  # both rows are taken, so this decodes; a finishes
+    assert finish(events, "a").reason == "length"
+    assert len(tokens(engine.step(), "c")) == 1  # c prefills into the freed row, b still running
+
+
+@pytest.mark.parametrize("max_batch", [1, 2, 3])
+def test_rows_moving_and_refilling_keep_every_output_right(model, max_batch):
+    generator = torch.Generator().manual_seed(5)
+    requests = [Request(f"r{i}", torch.randint(0, CFG.vocab_size, (3 + 4 * i % 11,), generator=generator).tolist(),
+                        1 + 5 * i % 9) for i in range(8)]
+    events = run(Engine(model, "cpu", max_batch=max_batch), requests, every=2)
+    for r in requests:
+        assert tokens(events, r.uid) == reference(model, r)
 
 
 def test_a_request_longer_than_a_cache_row_is_refused(model):

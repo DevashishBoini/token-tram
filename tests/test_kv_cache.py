@@ -27,7 +27,7 @@ def test_a_padded_batch_decoded_with_the_cache_matches_each_request_alone(model)
     for row, p in enumerate(prompts):
         ids[row, :len(p)] = p
     last = torch.tensor([2, 6, 4])
-    logits = model(ids, cache=Prefill(cache, 3, 7, "cpu"), last=last)[:, 0]
+    logits = model(ids, cache=Prefill(cache, 0, 3, 7, "cpu"), last=last)[:, 0]
     for step in range(5):
         for row, p in enumerate(prompts):
             alone = model(p[None])[0, -1]
@@ -40,7 +40,7 @@ def test_a_padded_batch_decoded_with_the_cache_matches_each_request_alone(model)
 
 def test_a_full_cache_is_refused(model):
     with pytest.raises(ValueError, match="full"):
-        Prefill(model.new_cache(1, 4), 1, 5, "cpu")
+        Prefill(model.new_cache(1, 4), 0, 1, 5, "cpu")
     with pytest.raises(ValueError, match="full"):
         Decode(model.new_cache(1, 4), [4], "cpu")
 

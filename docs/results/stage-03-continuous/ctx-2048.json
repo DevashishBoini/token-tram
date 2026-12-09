@@ -1,0 +1,60 @@
+{
+  "label": "stage-03-continuous",
+  "name": "ctx-2048",
+  "mode": "latency",
+  "workload": "a43f70f75dfc",
+  "summary": {
+    "prefill_ms": {
+      "n": 5,
+      "mean": 49.57368619998306,
+      "p50": 49.731533000112904,
+      "p90": 50.986336599862625,
+      "p99": null
+    },
+    "decode_step_ms": {
+      "n": 315,
+      "mean": 16.73962805079432,
+      "p50": 16.49713099982364,
+      "p90": 19.414343800008282,
+      "p99": 23.587524060003503
+    },
+    "batch_ms": {
+      "n": 5,
+      "mean": 1104.1769691999434,
+      "p50": 1109.8571480001738,
+      "p90": 1110.8623961999456,
+      "p99": null
+    }
+  },
+  "engine": {
+    "peak_memory_bytes": 5983091200
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 7923 MiB, 37.60, 2707 MHz, 73.46 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 8104 MiB, 40.50, 2947 MHz, 115.51 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-09T07:20:33+00:00",
+    "commit": "849a501",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "torch": "2.15.0+cu132"
+  },
+  "config": {
+    "mode": "latency",
+    "out": "results",
+    "label": "stage-03-continuous",
+    "name": "ctx-2048",
+    "seed": 0,
+    "batch_size": 1,
+    "input_len": 2048,
+    "output_len": 64,
+    "iterations": 5,
+    "num_warmups": 1,
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 1,
+    "kv_gib": 8.0
+  }
+}

@@ -20,26 +20,32 @@ class KVCache:
         self.v = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(num_layers)]
         self.rows, self.max_len = rows, max_len
 
+    def move(self, source: int, target: int, length: int) -> None:
+        """Copy the first `length` tokens of one row onto another."""
+        for tensor in self.k + self.v:
+            tensor[target, :, :length] = tensor[source, :, :length]
+
     def nbytes(self) -> int:
         """Bytes reserved by the buffers: the full capacity, not only the filled part."""
         return sum(t.numel() * t.element_size() for t in self.k + self.v)
 
 
 class Prefill:
-    """Whole prompts for rows 0..n-1, padded on the right to one width. Attention is causal, so no
-    real token ever sees the padding after it; the padding's cache entries are overwritten later."""
+    """Whole prompts for a run of rows from `first`, padded on the right to one width. Attention is
+    causal, so no real token ever sees the padding after it; its cache entries are overwritten later."""
 
     mask, causal = None, True
 
-    def __init__(self, cache: KVCache, rows: int, width: int, device: torch.device | str):
-        if rows > cache.rows or width > cache.max_len:
-            raise ValueError(f"KV cache is full: {rows} x {width}, capacity {cache.rows} x {cache.max_len}")
-        self.cache, self.rows, self.width = cache, rows, width
+    def __init__(self, cache: KVCache, first: int, count: int, width: int, device: torch.device | str):
+        if first + count > cache.rows or width > cache.max_len:
+            raise ValueError(f"KV cache is full: {first + count} x {width}, "
+                             f"capacity {cache.rows} x {cache.max_len}")
+        self.cache, self.rows, self.width = cache, slice(first, first + count), width
         self.positions = torch.arange(width, device=device)[None]  # (1, width), shared by the rows
 
     def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        self.cache.k[layer][:self.rows, :, :self.width] = k
-        self.cache.v[layer][:self.rows, :, :self.width] = v
+        self.cache.k[layer][self.rows, :, :self.width] = k
+        self.cache.v[layer][self.rows, :, :self.width] = v
         return k, v
 
 

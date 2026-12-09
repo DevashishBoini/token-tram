@@ -1,6 +1,7 @@
-"""Stage 02, static batching: up to max_batch waiting requests are taken as one batch. Their prompts
-are prefilled in one pass, then every step gives each of them one token. Nobody joins until the whole
-batch has finished, and a request that finishes early keeps its row, which is computed and thrown away.
+"""Stage 03, continuous batching: requests join and leave the batch between any two steps. A step
+is either a prefill of every waiting request there is a free row for, or one decode token for each
+running request. When a request leaves, the last row moves into its place, so the rows in use stay
+packed at the front of the cache.
 
 A caller adds requests, calls step() until nothing is left, and handles the events each step
 returns. This interface stays the same at every later stage.
@@ -45,7 +46,7 @@ class _Running:
     request: Request
     generator: torch.Generator
     generated: list[int] = field(default_factory=list)
-    done: bool = False
+    done: bool = False  # finished: its row is freed before the step returns
 
     @property
     def cached(self) -> int:
@@ -64,7 +65,7 @@ class Engine:
         with torch.inference_mode():  # the steps write it in inference mode
             self.cache = model.new_cache(max_batch, self.max_seq_len)
         self._waiting: deque[_Running] = deque()
-        self._batch: list[_Running] = []  # row i of the cache belongs to _batch[i]
+        self._running: list[_Running] = []  # row i of the cache belongs to _running[i]
         self._outbox: list[Event] = []
 
     def add_request(self, request: Request) -> None:
@@ -76,10 +77,12 @@ class Engine:
             return
         self._waiting.append(_Running(request, generator))
 
+    @torch.inference_mode()
     def abort(self, uid: str) -> None:
-        job = next((j for j in self._batch if j.request.uid == uid and not j.done), None)
+        job = next((j for j in self._running if j.request.uid == uid), None)
         if job is not None:
             job.done = True
+            self._free_done_rows()
         else:
             job = next((j for j in self._waiting if j.request.uid == uid), None)
             if job is None:
@@ -89,20 +92,27 @@ class Engine:
 
     @torch.inference_mode()
     def step(self) -> list[Event]:
-        """Start a batch (prefill) or give each running request one token (decode)."""
-        if all(job.done for job in self._batch):
-            self._batch = []
-            if self._waiting:
-                count = min(self.max_batch, len(self._waiting))
-                self._batch = [self._waiting.popleft() for _ in range(count)]
-                self._prefill(self._batch)
-        else:
+        """Prefill the requests that can join, or else give each running request one token."""
+        if self._waiting and len(self._running) < self.max_batch:
+            count = min(self.max_batch - len(self._running), len(self._waiting))
+            self._prefill([self._waiting.popleft() for _ in range(count)])
+        elif self._running:
             self._decode()
+        self._free_done_rows()
         events, self._outbox = self._outbox, []
         return events
 
     def has_unfinished(self) -> bool:
-        return bool(self._waiting or self._outbox or any(not job.done for job in self._batch))
+        return bool(self._waiting or self._running or self._outbox)
+
+    def _free_done_rows(self) -> None:
+        for row in reversed(range(len(self._running))):  # from the end, so a moved row is never done
+            if not self._running[row].done:
+                continue
+            last = self._running.pop()
+            if row < len(self._running):
+                self.cache.move(len(self._running), row, last.cached)
+                self._running[row] = last
 
     def _check(self, request: Request) -> torch.Generator:
         """Raises ValueError for a request the engine cannot serve."""
@@ -122,22 +132,20 @@ class Engine:
         width = max(lengths)
         ids = torch.tensor([job.request.input_ids + [0] * (width - n) for job, n in zip(jobs, lengths)],
                            device=self.device)
-        view = Prefill(self.cache, len(jobs), width, self.device)
+        view = Prefill(self.cache, len(self._running), len(jobs), width, self.device)
+        self._running += jobs
         last = torch.tensor(lengths, device=self.device) - 1
         self._emit(jobs, self.model(ids, cache=view, last=last)[:, 0])
 
     def _decode(self) -> None:
-        # a finished row stays in the batch: it gets a dummy input and its length stops growing
-        ids = torch.tensor([job.generated[-1:] or [0] for job in self._batch], device=self.device)
-        view = Decode(self.cache, [max(job.cached, 0) for job in self._batch], self.device)
-        self._emit(self._batch, self.model(ids, cache=view)[:, -1])
+        ids = torch.tensor([job.generated[-1:] for job in self._running], device=self.device)
+        view = Decode(self.cache, [job.cached for job in self._running], self.device)
+        self._emit(self._running, self.model(ids, cache=view)[:, -1])
 
     def _emit(self, jobs: list[_Running], logits: torch.Tensor) -> None:
         """Pick one token per row, (rows, vocab) in, and report those of unfinished requests."""
         greedy = logits.argmax(dim=-1).tolist()  # one read from the GPU for the whole batch
         for row, job in enumerate(jobs):
-            if job.done:
-                continue
             request = job.request
             token = greedy[row]
             if request.temperature >= GREEDY_BELOW:
