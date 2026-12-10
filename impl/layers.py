@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from impl.kv_cache import Decode, Prefill
+from impl.kv_cache import Chunk, Decode, Prefill
 
 ACTIVATIONS = {"silu": F.silu, "gelu": F.gelu}
 
@@ -56,7 +56,8 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 class Attention(nn.Module):
     """Causal grouped-query self-attention. With a KV cache view, the input is only the tokens not
-    yet cached: whole prompts (Prefill), or one token for each row (Decode)."""
+    yet cached: the first piece of prompts (Prefill), a later piece of one prompt (Chunk), or one token
+    for each row (Decode)."""
 
     def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, head_dim: int,
                  rms_norm_eps: float, qk_norm: bool = False):
@@ -74,7 +75,7 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(head_dim, rms_norm_eps) if qk_norm else None
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-                cache: Prefill | Decode | None = None, layer_idx: int = 0) -> torch.Tensor:
+                cache: Prefill | Chunk | Decode | None = None, layer_idx: int = 0) -> torch.Tensor:
         """x: (batch, seq, hidden). cos/sin: (batch or 1, 1, seq, head_dim), for x's positions."""
         b, s, _ = x.shape
         q = self.q_proj(x).view(b, s, self.num_heads, self.head_dim)

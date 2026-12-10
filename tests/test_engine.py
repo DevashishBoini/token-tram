@@ -125,3 +125,64 @@ def test_abort_finishes_a_request_once(model, uid):
     assert finish(events, uid).reason == "cancelled"
     other = "b" if uid == "a" else "a"
     assert len(tokens(events, other)) == 8
+
+
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+@pytest.mark.parametrize("budget", [1, 4, 7, 1000])
+@pytest.mark.parametrize("max_batch", [2, 4])
+def test_pieces_of_a_prompt_give_the_right_tokens_under_both_schedules(model, schedule, budget, max_batch):
+    generator = torch.Generator().manual_seed(6)
+    requests = [Request(f"r{i}", torch.randint(0, CFG.vocab_size, (3 + 5 * i % 17,), generator=generator).tolist(),
+                        2 + 3 * i % 7) for i in range(7)]
+    requests[2] = Request("r2", requests[2].input_ids, 5, temperature=0.8, top_k=15, seed=9)
+    engine = Engine(model, "cpu", max_batch=max_batch, prefill_budget=budget, schedule=schedule)
+    events = run(engine, requests, every=3)
+    for r in requests:
+        assert tokens(events, r.uid) == reference(model, r)
+
+
+def test_a_prompt_longer_than_the_budget_takes_several_steps_to_its_first_token(model):
+    engine = Engine(model, "cpu", prefill_budget=4)
+    engine.add_request(Request("a", prompts()[1], 3))  # 13 tokens: pieces of 4, 4, 4, 1
+    steps = 0
+    while not tokens(engine.step(), "a"):
+        steps += 1
+    assert steps == 3
+
+
+def run_a_long_prompt_beside_a_decoding_request(model, schedule):
+    engine = Engine(model, "cpu", max_batch=2, prefill_budget=3, schedule=schedule)
+    engine.add_request(Request("a", prompts()[0], 40, ignore_eos=True))
+    while not tokens(engine.step(), "a"):
+        pass
+    engine.add_request(Request("b", [1] * 24, 2))  # eight pieces of 3
+    a_tokens_before_b = 0
+    while True:
+        events = engine.step()
+        if tokens(events, "b"):
+            return a_tokens_before_b
+        a_tokens_before_b += len(tokens(events, "a"))
+
+
+def test_alternate_lets_a_running_request_decode_between_pieces_and_prefill_first_does_not(model):
+    assert run_a_long_prompt_beside_a_decoding_request(model, "prefill-first") == 0
+    assert run_a_long_prompt_beside_a_decoding_request(model, "alternate") >= 6
+
+
+def test_a_request_aborted_while_its_prompt_is_in_pieces_frees_its_row(model):
+    engine = Engine(model, "cpu", max_batch=1, prefill_budget=3)
+    engine.add_request(Request("a", [1] * 20, 4))
+    engine.add_request(Request("b", prompts()[0], 3))
+    events = engine.step()
+    engine.abort("a")
+    while engine.has_unfinished():
+        events += engine.step()
+    assert finish(events, "a").reason == "cancelled"
+    assert tokens(events, "b") == reference(model, Request("b", prompts()[0], 3))
+
+
+def test_an_unknown_schedule_or_budget_is_refused(model):
+    with pytest.raises(ValueError):
+        Engine(model, "cpu", schedule="sometimes")
+    with pytest.raises(ValueError):
+        Engine(model, "cpu", prefill_budget=0)

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from impl.config import ModelConfig
-from impl.kv_cache import Decode, Prefill
+from impl.kv_cache import Chunk, Decode, Prefill
 from impl.models.qwen3 import Qwen3ForCausalLM
 
 CFG = ModelConfig(architecture="Qwen3ForCausalLM", vocab_size=50, hidden_size=32, intermediate_size=64,
@@ -47,3 +47,21 @@ def test_a_full_cache_is_refused(model):
 
 def test_cache_size_counts_only_kv_heads(model):
     assert model.new_cache(3, 10).nbytes() == 2 * CFG.num_layers * CFG.num_kv_heads * 3 * 10 * CFG.head_dim * 4
+
+
+@torch.no_grad()
+def test_a_prompt_prefilled_in_pieces_matches_the_whole_prompt(model):
+    generator = torch.Generator().manual_seed(4)
+    prompt = torch.randint(0, CFG.vocab_size, (11,), generator=generator)
+    whole = model(prompt[None])[0, -1]
+    cache = model.new_cache(2, 16)
+    # the first piece goes in row 1 as a Prefill (next to nothing else), the rest as Chunks
+    model(prompt[None, :4], cache=Prefill(cache, 1, 1, 4, "cpu"), last=torch.tensor([3]))
+    model(prompt[None, 4:9], cache=Chunk(cache, 1, 4, 5, "cpu"), last=torch.tensor([4]))
+    logits = model(prompt[None, 9:], cache=Chunk(cache, 1, 9, 2, "cpu"), last=torch.tensor([1]))[0, 0]
+    torch.testing.assert_close(logits, whole, atol=1e-5, rtol=1e-5)
+
+
+def test_a_chunk_past_the_end_of_the_row_is_refused(model):
+    with pytest.raises(ValueError, match="full"):
+        Chunk(model.new_cache(1, 8), 0, 6, 3, "cpu")
