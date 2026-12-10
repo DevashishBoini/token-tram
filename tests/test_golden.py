@@ -29,6 +29,19 @@ def expected():
     return hf_reference.greedy_outputs(DEVICE, MAX_NEW_TOKENS, use_cache=True)
 
 
+def assert_same_or_near_tie(model, prompt, got, want):
+    """Equal token for token, or the first difference is a near-tie that a different bfloat16 kernel
+    can break the other way; anything else is a bug."""
+    at = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), None)
+    if at is None:
+        assert len(got) == len(want)
+        return
+    ids = torch.tensor([hf_reference.prompt_ids(prompt) + want[:at]], device=DEVICE)
+    with torch.inference_mode():
+        logits = model(ids, logits_to_keep=1)[0, -1].float()
+    assert logits.max() - logits[got[at]] <= NEAR_TIE and logits.max() - logits[want[at]] <= NEAR_TIE
+
+
 @pytest.mark.parametrize("prompt", hf_reference.PROMPTS, ids=[p[:30] for p in hf_reference.PROMPTS])
 def test_greedy_matches_hugging_face(model, expected, prompt):
     engine = Engine(model, DEVICE, model.config.eos_token_ids)
@@ -36,7 +49,7 @@ def test_greedy_matches_hugging_face(model, expected, prompt):
     out = []
     while engine.has_unfinished():
         out += [e.token for e in engine.step() if e.kind == "token"]
-    assert out == expected[prompt]
+    assert_same_or_near_tie(model, prompt, out, expected[prompt])
 
 
 @pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
@@ -52,13 +65,4 @@ def test_a_batch_of_different_lengths_matches_hugging_face(model, expected, sche
             if e.kind == "token":
                 out[e.uid].append(e.token)
     for i, prompt in enumerate(hf_reference.PROMPTS):
-        got, want = out[str(i)], expected[prompt]
-        at = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), None)
-        if at is None:
-            assert len(got) == len(want)
-            continue
-        # a batched bfloat16 pass can break a near-tie the other way; anything else is a bug
-        ids = torch.tensor([hf_reference.prompt_ids(prompt) + want[:at]], device=DEVICE)
-        with torch.inference_mode():
-            logits = model(ids, logits_to_keep=1)[0, -1].float()
-        assert logits.max() - logits[got[at]] <= NEAR_TIE and logits.max() - logits[want[at]] <= NEAR_TIE
+        assert_same_or_near_tie(model, prompt, out[str(i)], expected[prompt])

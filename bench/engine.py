@@ -32,8 +32,10 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("engine")
     group.add_argument("--model", default="weights/Qwen3-0.6B")
     group.add_argument("--device", default=None, help="cuda if available, else cpu")
-    group.add_argument("--max-batch", type=int, default=64, help="requests served together")
+    group.add_argument("--max-batch", type=int, default=256, help="most requests running together")
     group.add_argument("--kv-gib", type=float, default=8.0, help="GPU memory for the KV cache")
+    group.add_argument("--page-size", type=int, default=16, help="tokens per KV cache page")
+    group.add_argument("--max-seq-len", type=int, default=16384, help="longest prompt plus output accepted")
     group.add_argument("--prefill-budget", type=int, default=512, help="prompt tokens prefilled per step")
     group.add_argument("--schedule", choices=("prefill-first", "alternate"), default="prefill-first",
                        help="after a prefill step: prefill again (prefill-first) or decode (alternate)")
@@ -54,10 +56,12 @@ class TokenTram:
         model = load_model(args.model, device=device)
         loaded = time.perf_counter()
         cfg = model.config
-        # what one token costs: K and V, for every layer and KV head; the budget is split over the rows
+        # what one token costs: K and V, for every layer and KV head; the budget is cut into pages
         per_token = 2 * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * next(model.parameters()).element_size()
-        row_len = int(args.kv_gib * 2**30) // (per_token * args.max_batch)
-        self.core = Core(model, device, cfg.eos_token_ids, args.max_batch, row_len, args.prefill_budget, args.schedule)
+        num_pages = int(args.kv_gib * 2**30) // (per_token * args.page_size)
+        self.core = Core(model, device, cfg.eos_token_ids, args.max_batch,
+                         min(args.max_seq_len, (num_pages - 1) * args.page_size),
+                         args.prefill_budget, args.schedule, num_pages, args.page_size)
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size
@@ -98,7 +102,8 @@ class TokenTram:
             self.torch.cuda.reset_peak_memory_stats()
 
     def stats(self) -> dict:
-        return {"peak_memory_bytes": self.torch.cuda.max_memory_allocated() if self.cuda else None}
+        return {"peak_memory_bytes": self.torch.cuda.max_memory_allocated() if self.cuda else None,
+                **self.core.stats()}
 
 
 def from_args(args: argparse.Namespace) -> TokenTram:

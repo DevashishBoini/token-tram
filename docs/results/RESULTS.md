@@ -4,37 +4,32 @@ Times are in milliseconds; three values are p50 / p90 / p99. Brackets show the c
 
 ## Decode step by sequence length
 
-| prompt tokens | stage-03-continuous | stage-04-chunked | stage-04-chunked-alternate |
-|---|---|---|---|
-| 128 | 14.7 | 16.4 (+12%) | 16.0 (-3%) |
-| 512 | 15.1 | 16.3 (+7%) | 16.8 (+3%) |
-| 1024 | 15.2 | 15.9 (+4%) | 16.9 (+6%) |
-| 2048 | 16.5 | 16.0 (-3%) | 17.2 (+8%) |
-| 4096 | 16.0 | 15.9 (-1%) | 17.2 (+8%) |
+| prompt tokens | stage-04-chunked | stage-05-paged |
+|---|---|---|
+| 128 | 16.4 | 13.4 (-19%) |
+| 512 | 16.3 | 13.6 (-16%) |
+| 1024 | 15.9 | 13.8 (-13%) |
+| 2048 | 16.0 | 14.7 (-8%) |
+| 4096 | 15.9 | 13.9 (-13%) |
 
 ![decode step by length](decode-step-by-length.png)
 
 ## roofline
 
-Measured ceilings: stage-03-continuous 86296 GFLOP/s and 672 GB/s, stage-04-chunked 87258 GFLOP/s and 694 GB/s, stage-04-chunked-alternate 82457 GFLOP/s and 649 GB/s. Ridge point: 128 FLOP/byte. A step with lower arithmetic intensity (AI) is limited by memory, one with higher by compute.
+Measured ceilings: stage-04-chunked 87258 GFLOP/s and 694 GB/s, stage-05-paged 92312 GFLOP/s and 692 GB/s. Ridge point: 130 FLOP/byte. A step with lower arithmetic intensity (AI) is limited by memory, one with higher by compute.
 
 | run | batch | length | GFLOP | GB read | AI (FLOP/byte) | limit | floor ms | step ms | % of ceiling | GPU busy ms |
 |---|---|---|---|---|---|---|---|---|---|---|
-| stage-03-continuous | 1 | 128 | 1.22 | 1.21 | 1.0 | memory | 1.8 | 15.8 | 11 | 3.6 |
-| stage-03-continuous | 1 | 512 | 1.31 | 1.25 | 1.0 | memory | 1.9 | 17.9 | 10 | 3.8 |
-| stage-03-continuous | 1 | 1024 | 1.43 | 1.31 | 1.1 | memory | 2.0 | 17.9 | 11 | 3.9 |
-| stage-03-continuous | 1 | 2048 | 1.66 | 1.43 | 1.2 | memory | 2.1 | 18.8 | 11 | 4.1 |
-| stage-03-continuous | 1 | 4096 | 2.13 | 1.66 | 1.3 | memory | 2.5 | 18.1 | 14 | 4.4 |
 | stage-04-chunked | 1 | 128 | 1.22 | 1.21 | 1.0 | memory | 1.7 | 16.2 | 11 | 3.7 |
 | stage-04-chunked | 1 | 512 | 1.31 | 1.25 | 1.0 | memory | 1.8 | 18.6 | 10 | 3.9 |
 | stage-04-chunked | 1 | 1024 | 1.43 | 1.31 | 1.1 | memory | 1.9 | 20.0 | 9 | 4.0 |
 | stage-04-chunked | 1 | 2048 | 1.66 | 1.43 | 1.2 | memory | 2.1 | 17.9 | 12 | 4.3 |
 | stage-04-chunked | 1 | 4096 | 2.13 | 1.66 | 1.3 | memory | 2.4 | 18.3 | 13 | 4.6 |
-| stage-04-chunked-alternate | 1 | 128 | 1.22 | 1.21 | 1.0 | memory | 1.9 | 16.5 | 11 | 3.9 |
-| stage-04-chunked-alternate | 1 | 512 | 1.31 | 1.25 | 1.0 | memory | 1.9 | 17.7 | 11 | 3.8 |
-| stage-04-chunked-alternate | 1 | 1024 | 1.43 | 1.31 | 1.1 | memory | 2.0 | 18.4 | 11 | 4.0 |
-| stage-04-chunked-alternate | 1 | 2048 | 1.66 | 1.43 | 1.2 | memory | 2.2 | 17.6 | 12 | 4.3 |
-| stage-04-chunked-alternate | 1 | 4096 | 2.13 | 1.66 | 1.3 | memory | 2.6 | 17.5 | 15 | 4.6 |
+| stage-05-paged | 1 | 128 | 1.22 | 1.21 | 1.0 | memory | 1.7 | 14.1 | 12 | 3.7 |
+| stage-05-paged | 1 | 512 | 1.31 | 1.25 | 1.0 | memory | 1.8 | 16.4 | 11 | 3.9 |
+| stage-05-paged | 1 | 1024 | 1.43 | 1.31 | 1.1 | memory | 1.9 | 16.6 | 11 | 4.2 |
+| stage-05-paged | 1 | 2048 | 1.66 | 1.43 | 1.2 | memory | 2.1 | 24.5 | 8 | 4.9 |
+| stage-05-paged | 1 | 4096 | 2.13 | 1.66 | 1.3 | memory | 2.4 | 16.3 | 15 | 6.0 |
 
 ![roofline](roofline-c3f71be127df.png)
 
@@ -44,9 +39,8 @@ Mode `coldstart`, workload `128-16-0`.
 
 | run | to ready | weights | engine init | 1st TTFT | 2nd TTFT |
 |---|---|---|---|---|---|
-| stage-03-continuous | 2602.9 | 1638.4 | 64.3 | 575.1 | 17.2 |
-| stage-04-chunked | 2681.5 (+3%) | 1698.6 (+4%) | 68.1 (+6%) | 588.5 (+2%) | 17.7 (+3%) |
-| stage-04-chunked-alternate | 2696.3 (+1%) | 1680.0 (-1%) | 67.3 (-1%) | 574.3 (-2%) | 17.5 (-1%) |
+| stage-04-chunked | 2681.5 | 1698.6 | 68.1 | 588.5 | 17.7 |
+| stage-05-paged | 2330.5 (-13%) | 1382.1 (-19%) | 58.6 (-14%) | 770.6 (+31%) | 16.1 (-9%) |
 
 ## ctx-1024
 
@@ -54,9 +48,8 @@ Mode `latency`, workload `caa25a2150de`.
 
 | run | prefill p50 | decode step p50 | batch p50 |
 |---|---|---|---|
-| stage-03-continuous | 27.0 | 15.2 | 1009.4 |
-| stage-04-chunked | 47.0 (+74%) | 15.9 (+4%) | 1062.1 (+5%) |
-| stage-04-chunked-alternate | 46.6 (-1%) | 16.9 (+6%) | 1122.2 (+6%) |
+| stage-04-chunked | 47.0 | 15.9 | 1062.1 |
+| stage-05-paged | 41.5 (-12%) | 13.8 (-13%) | 945.2 (-11%) |
 
 ## ctx-128
 
@@ -64,9 +57,8 @@ Mode `latency`, workload `48d97e45278d`.
 
 | run | prefill p50 | decode step p50 | batch p50 |
 |---|---|---|---|
-| stage-03-continuous | 16.0 | 14.7 | 966.4 |
-| stage-04-chunked | 17.6 (+10%) | 16.4 (+12%) | 1069.3 (+11%) |
-| stage-04-chunked-alternate | 19.0 (+7%) | 16.0 (-3%) | 1036.2 (-3%) |
+| stage-04-chunked | 17.6 | 16.4 | 1069.3 |
+| stage-05-paged | 16.3 (-8%) | 13.4 (-19%) | 868.9 (-19%) |
 
 ## ctx-2048
 
@@ -74,9 +66,8 @@ Mode `latency`, workload `a43f70f75dfc`.
 
 | run | prefill p50 | decode step p50 | batch p50 |
 |---|---|---|---|
-| stage-03-continuous | 49.7 | 16.5 | 1109.9 |
-| stage-04-chunked | 106.9 (+115%) | 16.0 (-3%) | 1132.9 (+2%) |
-| stage-04-chunked-alternate | 108.4 (+1%) | 17.2 (+8%) | 1199.7 (+6%) |
+| stage-04-chunked | 106.9 | 16.0 | 1132.9 |
+| stage-05-paged | 92.8 (-13%) | 14.7 (-8%) | 1050.4 (-7%) |
 
 ## ctx-4096
 
@@ -84,9 +75,8 @@ Mode `latency`, workload `dfcac57c2920`.
 
 | run | prefill p50 | decode step p50 | batch p50 |
 |---|---|---|---|
-| stage-03-continuous | 113.1 | 16.0 | 1149.5 |
-| stage-04-chunked | 256.3 (+127%) | 15.9 (-1%) | 1272.1 (+11%) |
-| stage-04-chunked-alternate | 266.1 (+4%) | 17.2 (+8%) | 1357.9 (+7%) |
+| stage-04-chunked | 256.3 | 15.9 | 1272.1 |
+| stage-05-paged | 225.9 (-12%) | 13.9 (-13%) | 1107.1 (-13%) |
 
 ## ctx-512
 
@@ -94,9 +84,8 @@ Mode `latency`, workload `d2215701253f`.
 
 | run | prefill p50 | decode step p50 | batch p50 |
 |---|---|---|---|
-| stage-03-continuous | 19.5 | 15.1 | 996.4 |
-| stage-04-chunked | 20.8 (+7%) | 16.3 (+7%) | 1069.2 (+7%) |
-| stage-04-chunked-alternate | 20.2 (-3%) | 16.8 (+3%) | 1086.4 (+2%) |
+| stage-04-chunked | 20.8 | 16.3 | 1069.2 |
+| stage-05-paged | 20.2 (-3%) | 13.6 (-16%) | 888.1 (-17%) |
 
 ## latency
 
@@ -104,9 +93,8 @@ Mode `latency`, workload `fc3abae25cb4`.
 
 | run | prefill p50 | decode step p50 | batch p50 |
 |---|---|---|---|
-| stage-03-continuous | 25.0 | 15.7 | 1045.7 |
-| stage-04-chunked | 40.4 (+61%) | 16.7 (+6%) | 1111.9 (+6%) |
-| stage-04-chunked-alternate | 57.1 (+41%) | 18.8 (+13%) | 1260.5 (+13%) |
+| stage-04-chunked | 40.4 | 16.7 | 1111.9 |
+| stage-05-paged | 36.2 (-10%) | 13.9 (-16%) | 928.1 (-17%) |
 
 ## long-serve
 
@@ -114,9 +102,8 @@ Mode `serve`, workload `f4ef47164a71`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 35.0 / 50.3 / 90.7 | 16.1 / 17.8 / 19.1 | 15.9 / 19.0 / 22.8 | 2090.5 / 2291.5 / 2457.7 | 23.2 | 100 |
-| stage-04-chunked | 60.6 / 113.0 / 220.2 (+73%) | 17.0 / 19.5 / 20.0 (+5%) | 16.9 / 20.3 / 24.0 (+6%) | 2230.9 / 2532.5 / 2652.9 (+7%) | 23.2 (-0%) | 100 |
-| stage-04-chunked-alternate | 72.1 / 107.8 / 167.7 (+19%) | 17.3 / 19.6 / 20.7 (+2%) | 17.0 / 20.5 / 26.7 (+1%) | 2276.1 / 2565.8 / 2713.2 (+2%) | 23.2 (-0%) | 100 |
+| stage-04-chunked | 60.6 / 113.0 / 220.2 | 17.0 / 19.5 / 20.0 | 16.9 / 20.3 / 24.0 | 2230.9 / 2532.5 / 2652.9 | 23.2 | 100 |
+| stage-05-paged | 59.3 / 130.8 / 231.0 (-2%) | 15.1 / 15.7 / 16.0 (-11%) | 14.3 / 16.7 / 18.4 (-15%) | 1978.7 / 2072.0 / 2137.2 (-11%) | 23.2 (+0%) | 100 |
 
 ![throughput](long-serve-f4ef47164a71-throughput.png)
 
@@ -128,9 +115,8 @@ Mode `serve`, workload `b7f325319ad6`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 37.1 / 50.7 / 93.7 | 17.4 / 18.9 / 19.6 | 17.2 / 19.9 / 24.8 | 2244.9 / 2433.3 / 2531.4 | 47.3 | 99 |
-| stage-04-chunked | 57.8 / 87.4 / 161.2 (+56%) | 18.3 / 20.1 / 20.5 (+5%) | 18.1 / 20.8 / 26.4 (+5%) | 2394.1 / 2624.8 / 2654.4 (+7%) | 47.3 (-0%) | 99 |
-| stage-04-chunked-alternate | 75.3 / 90.2 / 186.6 (+30%) | 18.4 / 20.2 / 21.1 (+0%) | 18.1 / 21.0 / 39.7 (+0%) | 2405.1 / 2630.1 / 2761.6 (+0%) | 47.2 (-0%) | 99 |
+| stage-04-chunked | 57.8 / 87.4 / 161.2 | 18.3 / 20.1 / 20.5 | 18.1 / 20.8 / 26.4 | 2394.1 / 2624.8 / 2654.4 | 47.3 | 99 |
+| stage-05-paged | 53.1 / 99.2 / 161.4 (-8%) | 15.2 / 15.8 / 16.5 (-17%) | 14.4 / 16.8 / 19.0 (-20%) | 1992.1 / 2090.4 / 2181.5 (-17%) | 47.3 (+0%) | 99 |
 
 ![throughput](long-serve-over-b7f325319ad6-throughput.png)
 
@@ -142,9 +128,8 @@ Mode `serve`, workload `6d8f054aedcb`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 99.8 / 115.5 / 188.7 | 37.4 / 44.2 / 47.0 | 32.9 / 42.1 / 129.7 | 4848.9 / 5768.8 / 6078.7 | 152.3 | 96 |
-| stage-04-chunked | 195.9 / 225.6 / 358.3 (+96%) | 44.7 / 55.4 / 60.2 (+19%) | 33.7 / 46.1 / 225.6 (+3%) | 5874.8 / 7226.4 / 7834.1 (+21%) | 151.8 (-0%) | 96 |
-| stage-04-chunked-alternate | 389.4 / 762.0 / 1051.6 (+99%) | 47.3 / 55.9 / 60.2 (+6%) | 40.9 / 71.8 / 80.4 (+21%) | 6458.6 / 7773.3 / 8105.7 (+10%) | 151.5 (-0%) | 95 |
+| stage-04-chunked | 195.9 / 225.6 / 358.3 | 44.7 / 55.4 / 60.2 | 33.7 / 46.1 / 225.6 | 5874.8 / 7226.4 / 7834.1 | 151.8 | 96 |
+| stage-05-paged | 161.8 / 172.3 / 303.0 (-17%) | 18.3 / 22.3 / 25.8 (-59%) | 14.7 / 16.9 / 168.3 (-56%) | 2502.2 / 2994.4 / 3434.7 (-57%) | 154.8 (+2%) | 97 |
 
 ![throughput](longctx-serve-6d8f054aedcb-throughput.png)
 
@@ -156,9 +141,8 @@ Mode `serve`, workload `93a0fa2570d3`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 172.3 / 1749.2 / 2869.5 | 56.9 / 59.7 / 59.8 | 48.2 / 53.7 / 142.3 | 7536.5 / 9268.2 / 10357.8 | 234.6 | 92 |
-| stage-04-chunked | 3036.4 / 6583.7 / 7069.1 (+1662%) | 68.2 / 69.6 / 69.8 (+20%) | 48.6 / 52.3 / 403.2 (+1%) | 10772.9 / 15189.9 / 15885.3 (+43%) | 214.2 (-9%) | 84 **saturated** |
-| stage-04-chunked-alternate | 4309.1 / 8353.1 / 9001.4 (+42%) | 70.1 / 70.4 / 70.4 (+3%) | 73.3 / 85.4 / 89.1 (+51%) | 12188.6 / 17250.9 / 17919.7 (+13%) | 206.4 (-4%) | 81 **saturated** |
+| stage-04-chunked | 3036.4 / 6583.7 / 7069.1 | 68.2 / 69.6 / 69.8 | 48.6 / 52.3 / 403.2 | 10772.9 / 15189.9 / 15885.3 | 214.2 | 84 **saturated** |
+| stage-05-paged | 165.4 / 226.3 / 310.9 (-95%) | 23.2 / 28.6 / 32.7 (-66%) | 16.5 / 18.6 / 173.9 (-66%) | 3136.4 / 3789.5 / 4314.3 (-71%) | 244.1 (+14%) | 96 |
 
 ![throughput](longctx-serve-over-93a0fa2570d3-throughput.png)
 
@@ -170,9 +154,8 @@ Mode `serve`, workload `2d373f8daee5`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 36.2 / 48.9 / 63.7 | 31.2 / 35.5 / 37.7 | 30.0 / 37.3 / 59.1 | 7679.8 / 11475.4 / 12709.8 | 558.0 | 90 |
-| stage-04-chunked | 46.8 / 63.8 / 101.1 (+29%) | 33.0 / 38.3 / 40.8 (+6%) | 31.0 / 38.9 / 76.7 (+4%) | 8090.6 / 12189.1 / 13716.4 (+5%) | 555.4 (-0%) | 90 **saturated** |
-| stage-04-chunked-alternate | 70.0 / 105.4 / 175.4 (+50%) | 33.2 / 39.0 / 41.2 (+1%) | 31.2 / 43.2 / 60.3 (+1%) | 8185.9 / 12228.2 / 13855.6 (+1%) | 555.2 (-0%) | 90 **saturated** |
+| stage-04-chunked | 46.8 / 63.8 / 101.1 | 33.0 / 38.3 / 40.8 | 31.0 / 38.9 / 76.7 | 8090.6 / 12189.1 / 13716.4 | 555.4 | 90 **saturated** |
+| stage-05-paged | 37.1 / 51.0 / 71.6 (-21%) | 16.0 / 16.8 / 17.3 (-52%) | 14.6 / 17.1 / 52.2 (-53%) | 4052.1 / 5668.9 / 6153.1 (-50%) | 584.5 (+5%) | 94 |
 
 ![throughput](mixed-serve-2d373f8daee5-throughput.png)
 
@@ -184,13 +167,60 @@ Mode `serve`, workload `131068172f31`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 38.1 / 57.2 / 67.5 | 37.9 / 46.9 / 49.7 | 36.8 / 49.2 / 74.1 | 9725.9 / 13930.6 / 16918.9 | 694.0 | 85 **saturated** |
-| stage-04-chunked | 52.8 / 81.4 / 114.0 (+38%) | 40.5 / 50.4 / 53.6 (+7%) | 38.1 / 51.8 / 95.6 (+3%) | 10485.4 / 14701.5 / 17892.5 (+8%) | 689.7 (-1%) | 84 **saturated** |
-| stage-04-chunked-alternate | 79.2 / 143.2 / 231.8 (+50%) | 41.2 / 51.9 / 55.3 (+2%) | 39.4 / 59.2 / 80.0 (+3%) | 10758.2 / 15160.7 / 18473.1 (+3%) | 686.7 (-0%) | 84 **saturated** |
+| stage-04-chunked | 52.8 / 81.4 / 114.0 | 40.5 / 50.4 / 53.6 | 38.1 / 51.8 / 95.6 | 10485.4 / 14701.5 / 17892.5 | 689.7 | 84 **saturated** |
+| stage-05-paged | 39.6 / 53.0 / 74.4 (-25%) | 17.1 / 18.2 / 19.1 (-58%) | 15.9 / 17.8 / 55.3 (-58%) | 4316.9 / 6133.6 / 6682.2 (-59%) | 752.5 (+9%) | 92 |
 
 ![throughput](mixed-serve-over-131068172f31-throughput.png)
 
 ![latency](mixed-serve-over-131068172f31-latency.png)
+
+## prefix-cold-serve
+
+Mode `serve`, workload `61b639cc6ecb-cold`.
+
+| run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % | prefix hit % |
+|---|---|---|---|---|---|---|---|
+| stage-05-paged | 69.7 / 101.7 / 137.1 | 19.2 / 22.6 / 24.5 | 14.6 / 17.6 / 129.0 | 2478.7 / 3615.1 / 4235.9 | 479.4 | 97 | 0.0 |
+
+![throughput](prefix-cold-serve-61b639cc6ecb-cold-throughput.png)
+
+![latency](prefix-cold-serve-61b639cc6ecb-cold-latency.png)
+
+## prefix-serve
+
+Mode `serve`, workload `61b639cc6ecb-warm`.
+
+| run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % | prefix hit % |
+|---|---|---|---|---|---|---|---|
+| stage-05-paged | 68.9 / 101.8 / 126.9 | 19.1 / 22.3 / 24.1 | 14.6 / 17.4 / 127.9 | 2495.6 / 3592.6 / 4165.6 | 481.0 | 97 | 0.0 |
+
+![throughput](prefix-serve-61b639cc6ecb-warm-throughput.png)
+
+![latency](prefix-serve-61b639cc6ecb-warm-latency.png)
+
+## prefix-serve-over
+
+Mode `serve`, workload `59a520fd890e-warm`.
+
+| run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % | prefix hit % |
+|---|---|---|---|---|---|---|---|
+| stage-05-paged | 4300.2 / 12264.1 / 13079.1 | 63.7 / 69.4 / 77.6 | 24.6 / 131.2 / 239.1 | 13500.5 / 17805.3 / 20051.5 | 912.7 | 61 **saturated** | 0.0 |
+
+![throughput](prefix-serve-over-59a520fd890e-warm-throughput.png)
+
+![latency](prefix-serve-over-59a520fd890e-warm-latency.png)
+
+## prefix3k-serve
+
+Mode `serve`, workload `375be1149413-warm`.
+
+| run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % | prefix hit % |
+|---|---|---|---|---|---|---|---|
+| stage-05-paged | 193.1 / 360.9 / 550.4 | 25.0 / 35.4 / 41.0 | 16.6 / 19.4 / 364.7 | 3371.7 / 5496.9 / 6484.3 | 241.1 | 97 | 0.0 |
+
+![throughput](prefix3k-serve-375be1149413-warm-throughput.png)
+
+![latency](prefix3k-serve-375be1149413-warm-latency.png)
 
 ## shared-serve-light
 
@@ -198,9 +228,8 @@ Mode `serve`, workload `34596513553d`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 21.6 / 29.9 / 42.9 | 16.4 / 17.6 / 18.5 | 16.1 / 19.2 / 24.5 | 2148.8 / 2944.1 / 3379.6 | 46.2 | 99 |
-| stage-04-chunked | 28.7 / 57.2 / 157.1 (+33%) | 17.6 / 18.8 / 19.4 (+7%) | 17.2 / 20.2 / 25.3 (+7%) | 2285.7 / 3188.4 / 3543.3 (+6%) | 46.2 (-0%) | 99 |
-| stage-04-chunked-alternate | 28.8 / 57.8 / 124.9 (+0%) | 17.9 / 19.1 / 19.7 (+1%) | 17.4 / 20.4 / 26.2 (+2%) | 2267.4 / 3241.7 / 3563.8 (-1%) | 46.2 (-0%) | 99 |
+| stage-04-chunked | 28.7 / 57.2 / 157.1 | 17.6 / 18.8 / 19.4 | 17.2 / 20.2 / 25.3 | 2285.7 / 3188.4 / 3543.3 | 46.2 | 99 |
+| stage-05-paged | 26.7 / 68.9 / 179.1 (-7%) | 14.7 / 15.7 / 16.1 (-17%) | 14.1 / 16.8 / 19.4 (-18%) | 1890.7 / 2727.3 / 2967.5 (-17%) | 46.2 (+0%) | 99 |
 
 ![throughput](shared-serve-light-34596513553d-throughput.png)
 
@@ -212,9 +241,8 @@ Mode `serve`, workload `d5bd47fbfa76`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 26.9 / 33.6 / 37.1 | 19.1 / 20.2 / 20.5 | 18.1 / 21.1 / 37.8 | 2493.1 / 3429.7 / 3773.9 | 414.4 | 95 |
-| stage-04-chunked | 28.0 / 36.7 / 47.2 (+4%) | 21.2 / 23.2 / 23.5 (+11%) | 19.9 / 23.5 / 41.6 (+10%) | 2717.5 / 3852.6 / 4237.4 (+9%) | 412.6 (-0%) | 95 |
-| stage-04-chunked-alternate | 31.3 / 39.7 / 67.5 (+12%) | 21.6 / 23.4 / 24.3 (+2%) | 20.3 / 24.5 / 42.4 (+2%) | 2759.5 / 3875.1 / 4284.1 (+2%) | 411.5 (-0%) | 95 |
+| stage-04-chunked | 28.0 / 36.7 / 47.2 | 21.2 / 23.2 / 23.5 | 19.9 / 23.5 / 41.6 | 2717.5 / 3852.6 / 4237.4 | 412.6 | 95 |
+| stage-05-paged | 23.8 / 31.2 / 37.6 (-15%) | 15.1 / 15.6 / 16.2 (-29%) | 13.9 / 16.8 / 33.4 (-30%) | 1970.1 / 2744.5 / 2897.9 (-28%) | 418.0 (+1%) | 96 |
 
 ![throughput](shared-serve-main-d5bd47fbfa76-throughput.png)
 
@@ -226,9 +254,8 @@ Mode `serve`, workload `f09765e21b7a`.
 
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
-| stage-03-continuous | 28.9 / 39.1 / 47.8 | 26.4 / 31.9 / 35.5 | 23.9 / 41.3 / 60.6 | 3275.9 / 4909.9 / 5836.1 | 901.1 | 94 |
-| stage-04-chunked | 32.5 / 44.9 / 66.0 (+12%) | 30.7 / 36.7 / 40.6 (+16%) | 27.6 / 46.7 / 69.5 (+16%) | 3799.8 / 5771.5 / 6807.5 (+16%) | 896.9 (-0%) | 94 |
-| stage-04-chunked-alternate | 35.3 / 59.2 / 96.9 (+9%) | 31.5 / 37.7 / 41.9 (+3%) | 28.4 / 47.5 / 58.0 (+3%) | 3868.6 / 5875.9 / 6973.0 (+2%) | 897.1 (+0%) | 94 |
+| stage-04-chunked | 32.5 / 44.9 / 66.0 | 30.7 / 36.7 / 40.6 | 27.6 / 46.7 / 69.5 | 3799.8 / 5771.5 / 6807.5 | 896.9 | 94 |
+| stage-05-paged | 26.0 / 33.7 / 47.2 (-20%) | 17.8 / 18.9 / 19.6 (-42%) | 15.7 / 29.9 / 52.0 (-43%) | 2179.8 / 3216.4 / 3508.4 (-43%) | 913.7 (+2%) | 95 |
 
 ![throughput](shared-serve-stress-f09765e21b7a-throughput.png)
 
@@ -241,6 +268,7 @@ Mode `serve`, workload `ddeee928c121`.
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
 | stage-04-chunked | 64.6 / 96.7 / 157.9 | 28.6 / 35.2 / 39.1 | 24.9 / 32.9 / 111.6 | 3404.9 / 6268.3 / 7836.7 | 330.8 | 93 |
+| stage-05-paged | 61.8 / 95.9 / 156.7 (-4%) | 17.1 / 19.2 / 22.0 (-40%) | 14.3 / 17.2 / 97.2 (-43%) | 2246.6 / 3631.2 / 4233.5 (-34%) | 337.2 (+2%) | 95 |
 
 ![throughput](skew-serve-ddeee928c121-throughput.png)
 
@@ -253,10 +281,23 @@ Mode `serve`, workload `eaa6fac1fc94`.
 | run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
 |---|---|---|---|---|---|---|
 | stage-04-chunked | 371.1 / 4680.4 / 5919.3 | 56.2 / 59.1 / 66.6 | 46.0 / 84.1 / 174.9 | 8064.6 / 12856.8 / 14881.9 | 492.4 | 76 **saturated** |
+| stage-05-paged | 66.7 / 105.2 / 173.6 (-82%) | 21.0 / 24.3 / 30.8 (-63%) | 15.1 / 18.8 / 137.1 (-67%) | 2569.7 / 4490.6 / 5352.4 (-68%) | 593.9 (+21%) | 91 |
 
 ![throughput](skew-serve-over-eaa6fac1fc94-throughput.png)
 
 ![latency](skew-serve-over-eaa6fac1fc94-latency.png)
+
+## squeeze-serve
+
+Mode `serve`, workload `841261646998`.
+
+| run | TTFT ms | TPOT ms | ITL ms | E2E ms | out tok/s | rate kept % |
+|---|---|---|---|---|---|---|
+| stage-05-paged | 38.4 / 56.5 / 145.1 | 14.7 / 15.4 / 15.7 | 14.0 / 16.7 / 18.9 | 3820.8 / 4998.7 / 5599.1 | 104.4 | 99 |
+
+![throughput](squeeze-serve-841261646998-throughput.png)
+
+![latency](squeeze-serve-841261646998-latency.png)
 
 ## long-throughput
 
@@ -264,9 +305,8 @@ Mode `throughput`, workload `731c26efe514`.
 
 | run | req/s | out tok/s | total tok/s | TTFT ms | E2E ms |
 |---|---|---|---|---|---|
-| stage-03-continuous | 10.6 | 1350.6 | 12155.7 | 1752.0 / 6469.1 / 6469.1 | 5613.5 / 9477.0 / 9477.0 |
-| stage-04-chunked | 8.3 (-22%) | 1059.2 (-22%) | 9533.1 (-22%) | 2327.6 / 8334.4 / 8748.3 (+33%) | 7139.9 / 12084.3 / 12084.3 (+27%) |
-| stage-04-chunked-alternate | 5.1 (-38%) | 658.4 (-38%) | 5925.3 (-38%) | 5950.5 / 12585.6 / 14123.1 (+156%) | 15922.8 / 19023.7 / 19408.2 (+123%) |
+| stage-04-chunked | 8.3 | 1059.2 | 9533.1 | 2327.6 / 8334.4 / 8748.3 | 7139.9 / 12084.3 / 12084.3 |
+| stage-05-paged | 10.0 (+21%) | 1278.6 (+21%) | 11507.2 (+21%) | 2105.2 / 7302.3 / 7729.3 (-10%) | 6070.2 / 10011.0 / 10011.0 (-15%) |
 
 ![throughput](long-throughput-731c26efe514-throughput.png)
 
@@ -276,9 +316,8 @@ Mode `throughput`, workload `2e7e7c7ff792`.
 
 | run | req/s | out tok/s | total tok/s | TTFT ms | E2E ms |
 |---|---|---|---|---|---|
-| stage-03-continuous | 3.2 | 413.7 | 10342.3 | 8987.2 / 16443.5 / - | 12373.7 / 19802.1 / - |
-| stage-04-chunked | 2.6 (-20%) | 330.7 (-20%) | 8266.7 (-20%) | 10816.2 / 20325.2 / - (+20%) | 15503.5 / 24774.1 / - (+25%) |
-| stage-04-chunked-alternate | 1.6 (-37%) | 209.4 (-37%) | 5235.0 (-37%) | 16587.7 / 31165.4 / - (+53%) | 25487.2 / 38111.2 / - (+64%) |
+| stage-04-chunked | 2.6 | 330.7 | 8266.7 | 10816.2 / 20325.2 / - | 15503.5 / 24774.1 / - |
+| stage-05-paged | 3.0 (+17%) | 385.5 (+17%) | 9636.7 (+17%) | 8891.4 / 17559.0 / - (-18%) | 15791.6 / 21252.0 / - (+2%) |
 
 ![throughput](longctx-throughput-2e7e7c7ff792-throughput.png)
 
@@ -288,11 +327,20 @@ Mode `throughput`, workload `96b7e7cc871c`.
 
 | run | req/s | out tok/s | total tok/s | TTFT ms | E2E ms |
 |---|---|---|---|---|---|
-| stage-03-continuous | 3.8 | 985.2 | 2971.8 | 16315.6 / 34879.3 / 40424.1 | 32069.4 / 48554.5 / 51327.2 |
-| stage-04-chunked | 3.5 (-8%) | 910.5 (-8%) | 2746.6 (-8%) | 17912.6 / 37742.6 / 43602.5 (+10%) | 34695.9 / 52602.6 / 55534.3 (+8%) |
-| stage-04-chunked-alternate | 3.5 (-2%) | 893.5 (-2%) | 2695.3 (-2%) | 18509.4 / 39297.2 / 44661.8 (+3%) | 35620.1 / 53649.8 / 56685.6 (+3%) |
+| stage-04-chunked | 3.5 | 910.5 | 2746.6 | 17912.6 / 37742.6 / 43602.5 | 34695.9 / 52602.6 / 55534.3 |
+| stage-05-paged | 9.9 (+179%) | 2538.5 (+179%) | 7657.2 (+179%) | 2543.2 / 12322.7 / 13472.0 (-86%) | 14090.9 / 18672.7 / 20067.6 (-59%) |
 
 ![throughput](mixed-throughput-96b7e7cc871c-throughput.png)
+
+## prefix-throughput
+
+Mode `throughput`, workload `cf76a3411289-warm`.
+
+| run | req/s | out tok/s | total tok/s | TTFT ms | E2E ms | prefix hit % |
+|---|---|---|---|---|---|---|
+| stage-05-paged | 7.4 | 957.8 | 9555.7 | 10254.9 / 20918.0 / 23696.3 | 17968.4 / 25711.8 / 26686.6 | 0.0 |
+
+![throughput](prefix-throughput-cf76a3411289-warm-throughput.png)
 
 ## shared-throughput
 
@@ -300,9 +348,8 @@ Mode `throughput`, workload `b0ea9823f4c0`.
 
 | run | req/s | out tok/s | total tok/s | TTFT ms | E2E ms |
 |---|---|---|---|---|---|
-| stage-03-continuous | 10.3 | 1319.2 | 3954.6 | 1735.1 / 6841.1 / 7806.2 | 7869.7 / 11122.9 / 12104.1 |
-| stage-04-chunked | 9.1 (-12%) | 1157.5 (-12%) | 3469.8 (-12%) | 2487.1 / 8069.2 / 9088.6 (+43%) | 9160.8 / 12708.5 / 13818.0 (+16%) |
-| stage-04-chunked-alternate | 8.9 (-2%) | 1136.7 (-2%) | 3407.4 (-2%) | 2764.5 / 8296.4 / 9342.2 (+11%) | 9471.4 / 12969.1 / 14110.8 (+3%) |
+| stage-04-chunked | 9.1 | 1157.5 | 3469.8 | 2487.1 / 8069.2 / 9088.6 | 9160.8 / 12708.5 / 13818.0 |
+| stage-05-paged | 26.2 (+189%) | 3350.5 (+189%) | 10043.6 (+189%) | 792.8 / 1411.5 / 1570.4 (-68%) | 3879.8 / 4724.0 / 4877.7 (-58%) |
 
 ![throughput](shared-throughput-b0ea9823f4c0-throughput.png)
 
@@ -313,5 +360,6 @@ Mode `throughput`, workload `9d4ff6dfb28b`.
 | run | req/s | out tok/s | total tok/s | TTFT ms | E2E ms |
 |---|---|---|---|---|---|
 | stage-04-chunked | 4.3 | 520.6 | 4873.9 | 19438.9 / 36936.7 / 40681.9 | 25104.9 / 42590.6 / 46512.5 |
+| stage-05-paged | 7.9 (+86%) | 970.1 (+86%) | 9081.9 (+86%) | 10156.9 / 19199.1 / 21004.2 (-48%) | 17894.0 / 23517.8 / 24918.0 (-29%) |
 
 ![throughput](skew-throughput-9d4ff6dfb28b-throughput.png)
