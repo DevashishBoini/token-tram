@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from impl.kv_cache import Chunk, Decode, Prefill
+from impl.kv_cache import Paged
 
 ACTIVATIONS = {"silu": F.silu, "gelu": F.gelu}
 
@@ -56,8 +56,7 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 class Attention(nn.Module):
     """Causal grouped-query self-attention. With a KV cache view, the input is only the tokens not
-    yet cached: the first piece of prompts (Prefill), a later piece of one prompt (Chunk), or one token
-    for each row (Decode)."""
+    yet cached: for each row of the batch, a piece of its prompt or one token to decode."""
 
     def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, head_dim: int,
                  rms_norm_eps: float, qk_norm: bool = False):
@@ -75,7 +74,7 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(head_dim, rms_norm_eps) if qk_norm else None
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-                cache: Prefill | Chunk | Decode | None = None, layer_idx: int = 0) -> torch.Tensor:
+                cache: Paged | None = None, layer_idx: int = 0) -> torch.Tensor:
         """x: (batch, seq, hidden). cos/sin: (batch or 1, 1, seq, head_dim), for x's positions."""
         b, s, _ = x.shape
         q = self.q_proj(x).view(b, s, self.num_heads, self.head_dim)
@@ -85,12 +84,10 @@ class Attention(nn.Module):
             q, k = self.q_norm(q), self.k_norm(k)
         q, k, v = (t.transpose(1, 2) for t in (q, k, v))  # (b, heads, s, head_dim)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        mask, causal = None, True
-        if cache is not None:
-            k, v = cache.update(layer_idx, k, v)  # everything cached, this input included
-            mask, causal = cache.mask, cache.causal
-        # enable_gqa: the kernel shares each KV head among its query heads, with no expanded copy
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=True)
+        if cache is not None:  # stores k and v, then attends over everything cached, this input included
+            out = cache.attend(layer_idx, q, k, v)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         return self.o_proj(out.transpose(1, 2).reshape(b, s, self.num_heads * self.head_dim))
 
 

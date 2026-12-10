@@ -186,3 +186,65 @@ def test_an_unknown_schedule_or_budget_is_refused(model):
         Engine(model, "cpu", schedule="sometimes")
     with pytest.raises(ValueError):
         Engine(model, "cpu", prefill_budget=0)
+
+
+def varied_requests(count=8, seed=7):
+    generator = torch.Generator().manual_seed(seed)
+    return [Request(f"r{i}", torch.randint(0, CFG.vocab_size, (3 + 7 * i % 19,), generator=generator).tolist(),
+                    3 + 4 * i % 9) for i in range(count)]
+
+
+@pytest.mark.parametrize("page_size", [1, 3, 16])
+def test_any_page_size_gives_the_right_tokens_and_returns_every_page(model, page_size):
+    requests = varied_requests()
+    engine = Engine(model, "cpu", max_batch=4, prefill_budget=6, page_size=page_size)
+    events = run(engine, requests, every=2)
+    for r in requests:
+        assert tokens(events, r.uid) == reference(model, r)
+    assert engine.stats() == {"preemptions": 0, "leaked_pages": 0}
+    assert engine.cache.free_count() == engine.cache.num_pages - 1
+
+
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+def test_a_pool_too_small_for_the_batch_preempts_and_still_gives_the_right_tokens(model, schedule):
+    requests = varied_requests()
+    # room for about two requests at a time, though four are allowed to run
+    engine = Engine(model, "cpu", max_batch=4, max_seq_len=32, page_size=4, num_pages=14, schedule=schedule,
+                    prefill_budget=8)
+    events = run(engine, requests, every=1)
+    for r in requests:
+        assert tokens(events, r.uid) == reference(model, r)
+        assert finish(events, r.uid).reason == "length"
+    assert engine.preemptions > 0
+    assert engine.stats()["leaked_pages"] == 0 and engine.cache.free_count() == 13
+
+
+def test_a_request_is_preempted_after_it_started_decoding_and_continues_where_it_was(model):
+    r = Request("a", prompts()[0], 12, temperature=0.9, top_k=20, seed=4)
+    engine = Engine(model, "cpu", max_batch=2, max_seq_len=24, page_size=4, num_pages=7)
+    engine.add_request(r)
+    events = []
+    for _ in range(4):
+        events += engine.step()
+    assert len(tokens(events, "a")) == 4
+    engine._preempt(engine._running[0])  # as if the pool had run dry just now
+    while engine.has_unfinished():
+        events += engine.step()
+    assert tokens(events, "a") == reference(model, r)
+
+
+@pytest.mark.parametrize("uid", ["a", "b"])
+def test_aborting_a_request_returns_its_pages(model, uid):
+    engine = Engine(model, "cpu", max_batch=1, prefill_budget=3, page_size=4)
+    engine.add_request(Request("a", [1] * 20, 4))
+    engine.add_request(Request("b", prompts()[0], 3))
+    engine.step()
+    engine.abort(uid)
+    while engine.has_unfinished():
+        engine.step()
+    assert engine.stats()["leaked_pages"] == 0 and engine.cache.free_count() == engine.cache.num_pages - 1
+
+
+def test_a_pool_that_cannot_hold_one_full_request_is_refused(model):
+    with pytest.raises(ValueError, match="pool"):
+        Engine(model, "cpu", max_seq_len=64, page_size=4, num_pages=10)

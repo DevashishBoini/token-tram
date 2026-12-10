@@ -1,103 +1,94 @@
-"""KV cache for a batch: the keys and values of every token so far, one row per request.
+"""Paged KV cache: the keys and values of every token so far, in fixed-size pages shared by all requests.
 
-One preallocated buffer per layer, (rows, kv_heads, max_len, head_dim), so nothing is reallocated
-while serving. Only the key-value heads are stored (grouped-query attention). A step reads and
-writes it through one of three views: Prefill for the first piece of several prompts at once, Chunk
-for a later piece of one prompt, Decode for one token per row. The engine keeps each row's length;
-the cache itself holds only the tensors.
+One preallocated buffer per layer, (kv_heads, slots, head_dim), cut into pages of `page_size` slots.
+A request owns a list of pages (its block table), taken from a free list as it grows and given back
+when it ends, so memory is spent on the tokens a request has, not on the longest one it might reach.
+Page 0 is never handed out: it is the scratch page that padding reads from and writes to.
+
+A step reads and writes the cache through one view, Paged: for each request in the batch, the pages
+it owns, how many of its tokens are cached, and how many new ones the step adds. Prefill, a later
+piece of a prompt and decode are the same thing at different counts.
 """
 
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
+
+from impl import paged_attention
 
 
-class KVCache:
-    def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, rows: int, max_len: int,
+class PagedKVCache:
+    def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, num_pages: int, page_size: int,
                  device: torch.device | str, dtype: torch.dtype):
-        shape = (rows, num_kv_heads, max_len, head_dim)
+        if num_pages < 2:
+            raise ValueError("a cache needs the scratch page and at least one page to hand out")
+        shape = (num_kv_heads, num_pages * page_size, head_dim)
         # zeros, not empty: a masked cell is still multiplied, and a NaN left in memory would spread
         self.k = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(num_layers)]
         self.v = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(num_layers)]
-        self.rows, self.max_len = rows, max_len
+        self.num_pages, self.page_size = num_pages, page_size
+        self.free = list(range(num_pages - 1, 0, -1))  # popped from the end: lowest page first
 
-    def move(self, source: int, target: int, length: int) -> None:
-        """Copy the first `length` tokens of one row onto another."""
-        for tensor in self.k + self.v:
-            tensor[target, :, :length] = tensor[source, :, :length]
+    def free_count(self) -> int:
+        return len(self.free)
+
+    def take(self, n: int) -> list[int]:
+        if n > len(self.free):
+            raise ValueError(f"KV cache is full: {n} pages wanted, {len(self.free)} free")
+        return [self.free.pop() for _ in range(n)]
+
+    def give(self, pages: list[int]) -> None:
+        self.free.extend(pages)
 
     def nbytes(self) -> int:
         """Bytes reserved by the buffers: the full capacity, not only the filled part."""
         return sum(t.numel() * t.element_size() for t in self.k + self.v)
 
 
-class Prefill:
-    """The first piece of the prompts of a run of rows from `first`, padded on the right to one width.
-    Attention is causal, so no real token ever sees the padding after it; its cache entries are
-    overwritten later."""
+class Paged:
+    """One step's batch. Row i has cached[i] tokens in pages[i] and takes counts[i] new tokens, padded
+    on the right to the widest. A new token sees every cached token of its row and the new ones before
+    it; the padding is written to slots nothing reads (the row's own unused slots, or the scratch page)."""
 
-    mask, causal = None, True
+    def __init__(self, cache: PagedKVCache, pages: list[list[int]], cached: list[int], counts: list[int],
+                 device: torch.device | str):
+        size, width = cache.page_size, max(counts)
+        longest = max(c + n for c, n in zip(cached, counts))
+        for table, c, n in zip(pages, cached, counts):
+            if len(table) * size < c + n:
+                raise ValueError(f"row holds {len(table)} pages, too few for {c + n} tokens")
+        cols = max(-(-(max(cached) + width) // size), *(len(t) for t in pages))
+        table = torch.tensor([t + [0] * (cols - len(t)) for t in pages],
+                             device=device)  # (rows, pages), padded with the scratch page
+        self.cache = cache
+        self.decode = max(counts) == 1 and paged_attention.available(device)  # the kernel reads the pages itself
+        self.table = table.int()
+        self.lengths = torch.tensor(cached, device=device, dtype=torch.int32) + 1
+        self.positions = torch.tensor(cached, device=device)[:, None] + torch.arange(width, device=device)
+        self.write = (table.gather(1, self.positions // size) * size + self.positions % size).flatten()
+        span = -(-longest // size)
+        self.rows, self.read = len(pages), table[:, :span].flatten()  # whole pages are read, not single slots
+        keys = torch.arange(span * size, device=device)  # the last page may be partly empty: masked
+        self.mask = (keys <= self.positions[:, :, None])[:, None]  # (rows, 1, width, keys)
 
-    def __init__(self, cache: KVCache, first: int, count: int, width: int, device: torch.device | str):
-        if first + count > cache.rows or width > cache.max_len:
-            raise ValueError(f"KV cache is full: {first + count} x {width}, "
-                             f"capacity {cache.rows} x {cache.max_len}")
-        self.cache, self.rows, self.width = cache, slice(first, first + count), width
-        self.positions = torch.arange(width, device=device)[None]  # (1, width), shared by the rows
+    def attend(self, layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """q: (rows, heads, width, head_dim); k, v: (rows, kv_heads, width, head_dim), the new tokens'.
+        Store k and v, and attend over all the keys and values of each row."""
+        heads, dim = k.shape[1], k.shape[3]
+        self.cache.k[layer][:, self.write] = k.transpose(0, 1).reshape(heads, -1, dim)
+        self.cache.v[layer][:, self.write] = v.transpose(0, 1).reshape(heads, -1, dim)
+        if self.decode:
+            out = paged_attention.decode_attention(q.reshape(len(q), -1, dim), self.cache.k[layer],
+                                                   self.cache.v[layer], self.table, self.lengths,
+                                                   self.cache.page_size)
+            return out.view_as(q)
+        # enable_gqa: the kernel shares each KV head among its query heads, with no expanded copy
+        return F.scaled_dot_product_attention(q, self._read(self.cache.k[layer]), self._read(self.cache.v[layer]),
+                                              attn_mask=self.mask, enable_gqa=True)
 
-    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        self.cache.k[layer][self.rows, :, :self.width] = k
-        self.cache.v[layer][self.rows, :, :self.width] = v
-        return k, v
-
-
-class Chunk:
-    """The next `count` tokens of one row's prompt, after `start` tokens already cached. Each new
-    token sees every cached token and the new ones before it, which is not the plain causal mask
-    (that one assumes the queries and keys start together), so the mask is built here."""
-
-    causal = False
-
-    def __init__(self, cache: KVCache, row: int, start: int, count: int, device: torch.device | str):
-        end = start + count
-        if row >= cache.rows or end > cache.max_len:
-            raise ValueError(f"KV cache is full: row {row} to {end}, capacity {cache.rows} x {cache.max_len}")
-        self.cache, self.row, self.start, self.end = cache, row, start, end
-        self.positions = torch.arange(start, end, device=device)[None]  # (1, count)
-        self.mask = torch.arange(end, device=device)[None, :] <= self.positions[0][:, None]  # (count, end)
-
-    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        self.cache.k[layer][self.row, :, self.start:self.end] = k[0]
-        self.cache.v[layer][self.row, :, self.start:self.end] = v[0]
-        return self.cache.k[layer][self.row:self.row + 1, :, :self.end], self.cache.v[layer][self.row:self.row + 1, :, :self.end]
-
-
-class Decode:
-    """One new token for each of rows 0..n-1; lengths[i] is how many tokens row i has cached."""
-
-    causal = False
-
-    def __init__(self, cache: KVCache, lengths: list[int], device: torch.device | str):
-        longest = max(lengths) + 1
-        if len(lengths) > cache.rows or longest > cache.max_len:
-            raise ValueError(f"KV cache is full: {len(lengths)} x {longest}, "
-                             f"capacity {cache.rows} x {cache.max_len}")
-        self.cache, self.longest = cache, longest
-        self.rows = torch.arange(len(lengths), device=device)
-        self.positions = torch.tensor(lengths, device=device)[:, None]  # (rows, 1)
-        self.at = lengths[0] if min(lengths) + 1 == longest else None  # one position for every row
-        self.mask = None  # rows of equal length may see every key
-        if self.at is None:  # shorter rows must not see what lies past their end
-            keys = torch.arange(longest, device=device)
-            self.mask = (keys <= self.positions)[:, None, None, :]  # (rows, 1, 1, keys)
-
-    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        n = len(self.rows)
-        if self.at is not None:  # a plain slice write is much cheaper than writing by index
-            self.cache.k[layer][:n, :, self.at:self.longest] = k
-            self.cache.v[layer][:n, :, self.at:self.longest] = v
-        else:
-            at = self.positions[:, 0]
-            self.cache.k[layer][self.rows, :, at] = k[:, :, 0]
-            self.cache.v[layer][self.rows, :, at] = v[:, :, 0]
-        return self.cache.k[layer][:n, :, :self.longest], self.cache.v[layer][:n, :, :self.longest]
+    def _read(self, buffer: torch.Tensor) -> torch.Tensor:
+        """(rows, kv_heads, keys, head_dim): the rows' pages, in order, copied page by page."""
+        heads, dim = buffer.shape[0], buffer.shape[2]
+        pages = buffer.view(heads, -1, self.cache.page_size, dim).index_select(1, self.read)  # (heads, rows * span, size, dim)
+        return pages.view(heads, self.rows, -1, dim).transpose(0, 1)
