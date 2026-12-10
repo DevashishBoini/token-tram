@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The fixed set of loads this stage is measured with on the RTX 5070 Ti (16 GB). Usage: ./run_shared.sh <label> [engine flags...]
+# Stage 04 is run twice: ./run_shared.sh stage-04-chunked, and ./run_shared.sh stage-04-chunked-alternate --schedule alternate
 # A run whose JSON already exists is skipped, so a rerun picks up where it stopped.
 # ONLY="name name" runs just those loads, so two stages can take turns on one load.
 set -uo pipefail
@@ -33,6 +34,11 @@ mixed=(--input-len 512 --output-len 256 --range-ratio 0.5 --repeats 1)
 bench mixed-throughput throughput "${mixed[@]}" --num-prompts 200
 bench mixed-serve      serve "${mixed[@]}" --num-prompts 200 --request-rate 2.5
 bench mixed-serve-over serve "${mixed[@]}" --num-prompts 200 --request-rate 3.3
+# prompts of 3,072 tokens, where a prefill is long enough to stall decoding: 16 rows of about 4,680 tokens
+longctx=(--input-len 3072 --output-len 128 --range-ratio 0 --repeats 1 --max-batch 16)
+bench longctx-throughput throughput "${longctx[@]}" --num-prompts 64
+bench longctx-serve      serve "${longctx[@]}" --num-prompts 100 --request-rate 1.5
+bench longctx-serve-over serve "${longctx[@]}" --num-prompts 100 --request-rate 2.4
 bench coldstart coldstart
 bench roofline  roofline --max-batch 1  # one long request: the whole KV budget in one row
 for len in 128 512 1024 2048 4096; do

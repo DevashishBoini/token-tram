@@ -2,8 +2,9 @@
 
 One preallocated buffer per layer, (rows, kv_heads, max_len, head_dim), so nothing is reallocated
 while serving. Only the key-value heads are stored (grouped-query attention). A step reads and
-writes it through one of two views: Prefill for whole prompts, Decode for one token per row. The
-engine keeps each row's length; the cache itself holds only the tensors.
+writes it through one of three views: Prefill for the first piece of several prompts at once, Chunk
+for a later piece of one prompt, Decode for one token per row. The engine keeps each row's length;
+the cache itself holds only the tensors.
 """
 
 from __future__ import annotations
@@ -31,8 +32,9 @@ class KVCache:
 
 
 class Prefill:
-    """Whole prompts for a run of rows from `first`, padded on the right to one width. Attention is
-    causal, so no real token ever sees the padding after it; its cache entries are overwritten later."""
+    """The first piece of the prompts of a run of rows from `first`, padded on the right to one width.
+    Attention is causal, so no real token ever sees the padding after it; its cache entries are
+    overwritten later."""
 
     mask, causal = None, True
 
@@ -47,6 +49,27 @@ class Prefill:
         self.cache.k[layer][self.rows, :, :self.width] = k
         self.cache.v[layer][self.rows, :, :self.width] = v
         return k, v
+
+
+class Chunk:
+    """The next `count` tokens of one row's prompt, after `start` tokens already cached. Each new
+    token sees every cached token and the new ones before it, which is not the plain causal mask
+    (that one assumes the queries and keys start together), so the mask is built here."""
+
+    causal = False
+
+    def __init__(self, cache: KVCache, row: int, start: int, count: int, device: torch.device | str):
+        end = start + count
+        if row >= cache.rows or end > cache.max_len:
+            raise ValueError(f"KV cache is full: row {row} to {end}, capacity {cache.rows} x {cache.max_len}")
+        self.cache, self.row, self.start, self.end = cache, row, start, end
+        self.positions = torch.arange(start, end, device=device)[None]  # (1, count)
+        self.mask = torch.arange(end, device=device)[None, :] <= self.positions[0][:, None]  # (count, end)
+
+    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        self.cache.k[layer][self.row, :, self.start:self.end] = k[0]
+        self.cache.v[layer][self.row, :, self.start:self.end] = v[0]
+        return self.cache.k[layer][self.row:self.row + 1, :, :self.end], self.cache.v[layer][self.row:self.row + 1, :, :self.end]
 
 
 class Decode:

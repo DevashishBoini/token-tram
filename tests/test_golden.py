@@ -39,8 +39,11 @@ def test_greedy_matches_hugging_face(model, expected, prompt):
     assert out == expected[prompt]
 
 
-def test_a_batch_of_different_lengths_matches_hugging_face(model, expected):
-    engine = Engine(model, DEVICE, model.config.eos_token_ids, max_batch=len(hf_reference.PROMPTS))
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+@pytest.mark.parametrize("budget", [7, 512])  # prompts in pieces, and in one
+def test_a_batch_of_different_lengths_matches_hugging_face(model, expected, schedule, budget):
+    engine = Engine(model, DEVICE, model.config.eos_token_ids, max_batch=len(hf_reference.PROMPTS),
+                    prefill_budget=budget, schedule=schedule)
     for i, prompt in enumerate(hf_reference.PROMPTS):
         engine.add_request(Request(str(i), hf_reference.prompt_ids(prompt), MAX_NEW_TOKENS))
     out = {str(i): [] for i in range(len(hf_reference.PROMPTS))}

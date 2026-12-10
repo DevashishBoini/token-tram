@@ -34,6 +34,9 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--device", default=None, help="cuda if available, else cpu")
     group.add_argument("--max-batch", type=int, default=64, help="requests served together")
     group.add_argument("--kv-gib", type=float, default=8.0, help="GPU memory for the KV cache")
+    group.add_argument("--prefill-budget", type=int, default=512, help="prompt tokens prefilled per step")
+    group.add_argument("--schedule", choices=("prefill-first", "alternate"), default="prefill-first",
+                       help="after a prefill step: prefill again (prefill-first) or decode (alternate)")
 
 
 class TokenTram:
@@ -54,7 +57,7 @@ class TokenTram:
         # what one token costs: K and V, for every layer and KV head; the budget is split over the rows
         per_token = 2 * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * next(model.parameters()).element_size()
         row_len = int(args.kv_gib * 2**30) // (per_token * args.max_batch)
-        self.core = Core(model, device, cfg.eos_token_ids, args.max_batch, row_len)
+        self.core = Core(model, device, cfg.eos_token_ids, args.max_batch, row_len, args.prefill_budget, args.schedule)
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size
