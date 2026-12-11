@@ -1,0 +1,128 @@
+{
+  "label": "stage-07-overlap",
+  "name": "skew-throughput",
+  "mode": "throughput",
+  "workload": "9d4ff6dfb28b",
+  "summary": {
+    "completed": 200,
+    "cancelled": 0,
+    "wasted_tokens": 0,
+    "duration_s": 20.282630726000207,
+    "output_tokens": 24477,
+    "request_throughput": 9.860653812703939,
+    "output_throughput": 1206.7961168677716,
+    "total_token_throughput": 11297.844105905539,
+    "ttft_ms": {
+      "n": 200,
+      "mean": 7747.360385440452,
+      "p50": 8003.400022000278,
+      "p90": 14727.747241100224,
+      "p99": 16267.862357000922
+    },
+    "tpot_ms": {
+      "n": 200,
+      "mean": 49.484397843802256,
+      "p50": 47.96368840728827,
+      "p90": 62.395069659877834,
+      "p99": 147.58189465309562
+    },
+    "itl_ms": {
+      "n": 24277,
+      "mean": 45.38357709099133,
+      "p50": 22.530861000632285,
+      "p90": 104.08796699994127,
+      "p99": 209.94036900083302
+    },
+    "e2el_ms": {
+      "n": 200,
+      "mean": 13256.245890630435,
+      "p50": 13852.271872499841,
+      "p90": 18627.535514801093,
+      "p99": 19995.937439840272
+    }
+  },
+  "engine": {
+    "peak_memory_bytes": 9864000000,
+    "preemptions": 21,
+    "leaked_pages": 0,
+    "prefix_hit_rate": 0.0
+  },
+  "runs": [
+    {
+      "completed": 200,
+      "cancelled": 0,
+      "wasted_tokens": 0,
+      "duration_s": 20.282630726000207,
+      "output_tokens": 24477,
+      "request_throughput": 9.860653812703939,
+      "output_throughput": 1206.7961168677716,
+      "total_token_throughput": 11297.844105905539,
+      "ttft_ms": {
+        "n": 200,
+        "mean": 7747.360385440452,
+        "p50": 8003.400022000278,
+        "p90": 14727.747241100224,
+        "p99": 16267.862357000922
+      },
+      "tpot_ms": {
+        "n": 200,
+        "mean": 49.484397843802256,
+        "p50": 47.96368840728827,
+        "p90": 62.395069659877834,
+        "p99": 147.58189465309562
+      },
+      "itl_ms": {
+        "n": 24277,
+        "mean": 45.38357709099133,
+        "p50": 22.530861000632285,
+        "p90": 104.08796699994127,
+        "p99": 209.94036900083302
+      },
+      "e2el_ms": {
+        "n": 200,
+        "mean": 13256.245890630435,
+        "p50": 13852.271872499841,
+        "p90": 18627.535514801093,
+        "p99": 19995.937439840272
+      }
+    }
+  ],
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 11463 MiB, 46.00, 2632 MHz, 73.38 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 11667 MiB, 49.90, 2932 MHz, 116.85 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-10T19:14:27+00:00",
+    "commit": "6a70068",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "torch": "2.15.0+cu132"
+  },
+  "config": {
+    "mode": "throughput",
+    "out": "results",
+    "label": "stage-07-overlap",
+    "name": "skew-throughput",
+    "seed": 0,
+    "dataset": "random",
+    "num_prompts": 200,
+    "input_len": 1024,
+    "output_len": 128,
+    "range_ratio": 0.9,
+    "prefix_len": 384,
+    "repeats": 1,
+    "num_warmups": 4,
+    "cold": false,
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 256,
+    "kv_gib": 8.0,
+    "page_size": 16,
+    "no_overlap": false,
+    "no_prefix_cache": false,
+    "max_seq_len": 16384,
+    "prefill_budget": 512,
+    "schedule": "prefill-first"
+  }
+}

@@ -18,6 +18,15 @@ import torch.nn.functional as F
 from impl import paged_attention
 
 
+def to_device(data: list, device: torch.device | str, dtype: torch.dtype = torch.long) -> torch.Tensor:
+    """A tensor on `device` from Python numbers, without waiting for the GPU. torch.tensor(data,
+    device="cuda") returns only once the GPU has finished all the work launched before it, which would
+    undo the overlap of one step with the next; a copy from pinned memory is simply queued."""
+    if torch.device(device).type != "cuda":
+        return torch.tensor(data, dtype=dtype, device=device)
+    return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
+
+
 class PagedKVCache:
     def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, num_pages: int, page_size: int,
                  device: torch.device | str, dtype: torch.dtype):
@@ -59,13 +68,13 @@ class Paged:
             if len(table) * size < c + n:
                 raise ValueError(f"row holds {len(table)} pages, too few for {c + n} tokens")
         cols = max(-(-(max(cached) + width) // size), *(len(t) for t in pages))
-        table = torch.tensor([t + [0] * (cols - len(t)) for t in pages],
-                             device=device)  # (rows, pages), padded with the scratch page
+        table = to_device([t + [0] * (cols - len(t)) for t in pages], device)  # (rows, pages), padded with
+        # the scratch page
         self.cache = cache
         self.decode = max(counts) == 1 and paged_attention.available(device)  # the kernel reads the pages itself
         self.table = table.int()
-        self.lengths = torch.tensor(cached, device=device, dtype=torch.int32) + 1
-        self.positions = torch.tensor(cached, device=device)[:, None] + torch.arange(width, device=device)
+        self.lengths = to_device(cached, device, torch.int32) + 1
+        self.positions = to_device(cached, device)[:, None] + torch.arange(width, device=device)
         self.write = (table.gather(1, self.positions // size) * size + self.positions % size).flatten()
         span = -(-longest // size)
         self.rows, self.read = len(pages), table[:, :span].flatten()  # whole pages are read, not single slots

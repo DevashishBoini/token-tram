@@ -1,0 +1,71 @@
+{
+  "label": "stage-07-overlap",
+  "name": "coldstart",
+  "mode": "coldstart",
+  "workload": "128-16-0",
+  "summary": {
+    "weights_load_ms": {
+      "n": 5,
+      "mean": 1458.3647447998374,
+      "p50": 1460.0548500002333,
+      "p90": 1533.453511198968,
+      "p99": null
+    },
+    "engine_init_ms": {
+      "n": 5,
+      "mean": 60.97024320006312,
+      "p50": 58.3115520003048,
+      "p90": 74.94145140008186,
+      "p99": null
+    },
+    "first_request_ttft_ms": {
+      "n": 5,
+      "mean": 1087.5782287999755,
+      "p50": 1020.7567130000825,
+      "p90": 1214.8173043999122,
+      "p99": null
+    },
+    "second_request_ttft_ms": {
+      "n": 5,
+      "mean": 28.822070000023814,
+      "p50": 29.126800000085495,
+      "p90": 30.469915800131275,
+      "p99": null
+    },
+    "process_start_to_ready_ms": {
+      "n": 5,
+      "mean": 2377.0362854003906,
+      "p50": 2350.384473800659,
+      "p90": 2493.037509918213,
+      "p99": null
+    }
+  },
+  "environment": {
+    "timestamp": "2026-12-10T19:45:20+00:00",
+    "commit": "6a70068",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39"
+  },
+  "config": {
+    "mode": "coldstart",
+    "out": "results",
+    "label": "stage-07-overlap",
+    "name": "coldstart",
+    "seed": 0,
+    "iterations": 5,
+    "input_len": 128,
+    "output_len": 16,
+    "child": false,
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 256,
+    "kv_gib": 8.0,
+    "page_size": 16,
+    "no_overlap": false,
+    "no_prefix_cache": false,
+    "max_seq_len": 16384,
+    "prefill_budget": 512,
+    "schedule": "prefill-first"
+  }
+}

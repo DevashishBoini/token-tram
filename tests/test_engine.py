@@ -88,7 +88,7 @@ def test_bad_requests_are_refused_without_disturbing_others(model, bad):
 
 
 def test_a_waiting_request_takes_a_row_as_soon_as_one_is_free(model):
-    engine = Engine(model, "cpu", max_batch=2)
+    engine = Engine(model, "cpu", max_batch=2, overlap=False)
     engine.add_request(Request("a", prompts()[0], 2))
     engine.add_request(Request("b", prompts()[1], 6))
     events = engine.step()  # a and b prefill together
@@ -142,7 +142,7 @@ def test_pieces_of_a_prompt_give_the_right_tokens_under_both_schedules(model, sc
 
 
 def test_a_prompt_longer_than_the_budget_takes_several_steps_to_its_first_token(model):
-    engine = Engine(model, "cpu", prefill_budget=4)
+    engine = Engine(model, "cpu", prefill_budget=4, overlap=False)
     engine.add_request(Request("a", prompts()[1], 3))  # 13 tokens: pieces of 4, 4, 4, 1
     steps = 0
     while not tokens(engine.step(), "a"):
@@ -151,7 +151,7 @@ def test_a_prompt_longer_than_the_budget_takes_several_steps_to_its_first_token(
 
 
 def run_a_long_prompt_beside_a_decoding_request(model, schedule):
-    engine = Engine(model, "cpu", max_batch=2, prefill_budget=3, schedule=schedule)
+    engine = Engine(model, "cpu", max_batch=2, prefill_budget=3, schedule=schedule, overlap=False)
     engine.add_request(Request("a", prompts()[0], 40, ignore_eos=True))
     while not tokens(engine.step(), "a"):
         pass
@@ -226,7 +226,7 @@ def test_a_request_is_preempted_after_it_started_decoding_and_continues_where_it
     events = []
     for _ in range(4):
         events += engine.step()
-    assert len(tokens(events, "a")) == 4
+    assert len(tokens(events, "a")) == 3  # the fourth is still on the way: preempting reads it first
     engine._preempt(engine._running[0])  # as if the pool had run dry just now
     while engine.has_unfinished():
         events += engine.step()
@@ -315,4 +315,54 @@ def test_a_pool_squeezed_into_preemptions_still_gives_the_right_tokens_with_the_
     events = run(engine, requests, every=1)
     for r in requests:
         assert tokens(events, r.uid) == reference(model, r)
+    assert engine.stats()["leaked_pages"] == 0
+
+
+def test_with_overlap_a_token_is_reported_one_step_after_it_is_computed(model):
+    for overlap, empty_steps in ((False, 0), (True, 1)):
+        engine = Engine(model, "cpu", overlap=overlap)
+        engine.add_request(Request("a", prompts()[0], 3))
+        steps = 0
+        while not tokens(engine.step(), "a"):
+            steps += 1
+        assert steps == empty_steps
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("budget", [5, 512])
+def test_overlap_changes_when_tokens_arrive_but_not_what_they_are(model, overlap, budget):
+    requests = varied_requests()
+    requests[3] = Request("r3", requests[3].input_ids, 9, temperature=0.8, top_k=15, seed=11)
+    engine = Engine(model, "cpu", max_batch=4, page_size=4, prefill_budget=budget, overlap=overlap)
+    events = run(engine, requests, every=2)
+    for r in requests:
+        assert tokens(events, r.uid) == reference(model, r)
+        assert finish(events, r.uid).reason == "length"
+    assert engine.stats()["leaked_pages"] == 0
+
+
+def test_the_extra_token_after_end_of_sequence_is_dropped(model):
+    r = Request("a", prompts()[0], 10, temperature=8.0, seed=3)  # sampled hot, so the tokens vary
+    out = reference(model, r)
+    at = next(i for i in range(1, len(out) - 1) if out[i] not in out[:i])  # serves as end-of-sequence
+    engine = Engine(model, "cpu", (out[at],))
+    events = run(engine, [r])
+    assert tokens(events, r.uid) == out[:at + 1] and finish(events, r.uid).reason == "stop"
+    assert engine.stats()["leaked_pages"] == 0 and not engine.has_unfinished()
+
+
+@pytest.mark.parametrize("steps", [1, 2, 3])
+def test_a_request_aborted_with_a_token_on_the_way_reports_nothing_more(model, steps):
+    engine = Engine(model, "cpu")
+    engine.add_request(Request("a", prompts()[0], 8))
+    engine.add_request(Request("b", prompts()[1], 8))
+    events = []
+    for _ in range(steps):
+        events += engine.step()
+    engine.abort("a")
+    after = []
+    while engine.has_unfinished():
+        after += engine.step()
+    assert tokens(after, "a") == [] and finish(after, "a").reason == "cancelled"
+    assert tokens(events + after, "b") == reference(model, Request("b", prompts()[1], 8))
     assert engine.stats()["leaked_pages"] == 0
