@@ -35,6 +35,7 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--max-batch", type=int, default=256, help="most requests running together")
     group.add_argument("--kv-gib", type=float, default=8.0, help="GPU memory for the KV cache")
     group.add_argument("--page-size", type=int, default=16, help="tokens per KV cache page")
+    group.add_argument("--no-overlap", action="store_true", help="read each step's tokens before launching the next")
     group.add_argument("--no-prefix-cache", action="store_true", help="do not reuse the pages of earlier prompts")
     group.add_argument("--max-seq-len", type=int, default=16384, help="longest prompt plus output accepted")
     group.add_argument("--prefill-budget", type=int, default=512, help="prompt tokens prefilled per step")
@@ -63,7 +64,7 @@ class TokenTram:
         self.core = Core(model, device, cfg.eos_token_ids, args.max_batch,
                          min(args.max_seq_len, (num_pages - 1) * args.page_size),
                          args.prefill_budget, args.schedule, num_pages, args.page_size,
-                         prefix_cache=not args.no_prefix_cache)
+                         prefix_cache=not args.no_prefix_cache, overlap=not args.no_overlap)
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size

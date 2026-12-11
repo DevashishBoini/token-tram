@@ -1,4 +1,12 @@
-"""Stage 06, prefix cache: full pages of the KV cache are kept in a radix tree over their tokens
+"""Stage 07, overlap: a step is launched before the tokens of the step before it have been read. The tokens
+stay on the GPU, so the next step takes them as input there, and the CPU reads them, reports them and
+prepares what follows while the GPU is already working. A token therefore reaches the caller one step later
+than without overlap, and the steps follow each other faster. A request that ends on its length is known
+to end when its last token is launched; one that ends on end-of-sequence is only found out when the token
+is read, by which time one more may be running, which is dropped. Preempting a request needs its tokens, so
+the engine reads them first. `overlap=False` reads every step at once.
+
+The prefix cache (stage 06): full pages of the KV cache are kept in a radix tree over their tokens
 (impl/radix_cache.py), after their request ends, until the room is needed. A request whose prompt starts with
 tokens that are already cached uses those pages and prefills only the rest. A page goes into the tree as soon
 as it is full, after a prefill piece or a decode step, so a request can share the pages of one that is still
@@ -35,9 +43,9 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 
-from impl.kv_cache import Paged
+from impl.kv_cache import Paged, to_device
 from impl.radix_cache import Node, RadixCache
-from impl.sampling import GREEDY_BELOW, sample_token
+from impl.sampling import GREEDY_BELOW, sample_on_device
 
 
 @dataclass(frozen=True)
@@ -68,8 +76,10 @@ SCHEDULES = ("prefill-first", "alternate")
 class _Running:
     request: Request
     generator: torch.Generator
-    tokens: list[int]  # the prompt, then every token generated so far
-    generated: list[int] = field(default_factory=list)
+    tokens: list[int]  # the prompt, then every token generated; the newest is a 0 until it is read
+    generated: list[int] = field(default_factory=list)  # those that have been read
+    slot: int = 0  # where its unread token is, in the step that produced it
+    closed: bool = False  # its finish has been reported: a token still on the way is dropped
     pages: list[int] = field(default_factory=list)  # the pages that hold its cached tokens
     shared: int = 0  # the first `shared` of those pages belong to the prefix tree, not to this request
     node: Node | None = None  # where they end in the tree: locked while the request runs
@@ -84,21 +94,38 @@ class _Running:
         return len(self.tokens) - self.cached
 
     @property
+    def known(self) -> int:
+        """Tokens whose value the CPU has: all of them, or all but the one still on the GPU."""
+        return len(self.request.input_ids) + len(self.generated)
+
+    @property
     def decoding(self) -> bool:
-        return bool(self.generated) and self.pending == 1
+        return len(self.tokens) > len(self.request.input_ids) and self.pending == 1
+
+
+@dataclass
+class _Flight:
+    """The tokens of one step, on their way from the GPU."""
+
+    jobs: list[_Running]  # one per token
+    on_device: torch.Tensor  # (jobs,), the input of the next step
+    on_host: torch.Tensor  # the same, once `ready` has happened
+    ready: torch.cuda.Event | None
 
 
 class Engine:
     def __init__(self, model: nn.Module, device: str, eos_token_ids: Sequence[int] = (),
                  max_batch: int = 8, max_seq_len: int = 1024, prefill_budget: int = 512,
                  schedule: str = "prefill-first", num_pages: int | None = None, page_size: int = 16,
-                 prefix_cache: bool = True):
+                 prefix_cache: bool = True, overlap: bool = True):
         if schedule not in SCHEDULES:
             raise ValueError(f"schedule must be one of {SCHEDULES}, got {schedule!r}")
         if prefill_budget < 1:
             raise ValueError("prefill_budget must be at least 1")
         self.prefill_budget = prefill_budget
         self.schedule = schedule
+        self.overlap = overlap
+        self._flight: _Flight | None = None  # launched and not yet read
         self._prefilled_last = False  # the last step was a prefill step
         self.model = model
         self.device = device
@@ -133,6 +160,7 @@ class Engine:
     def abort(self, uid: str) -> None:
         job = next((j for j in self._running if j.request.uid == uid), None)
         if job is not None:
+            job.closed = True
             self._running.remove(job)
             self._release(job)
         else:
@@ -144,7 +172,8 @@ class Engine:
 
     @torch.inference_mode()
     def step(self) -> list[Event]:
-        """One prefill step or one decode step, as the schedule says."""
+        """Launch one prefill step or one decode step, as the schedule says, and report the tokens of
+        the step before (without overlap: of this one)."""
         decoding = [job for job in self._running if job.decoding]
         plan = []
         if not (self.schedule == "alternate" and self._prefilled_last and decoding):
@@ -153,15 +182,20 @@ class Engine:
         if not prefill:
             plan = [(job, 1) for job in decoding]
         plan = self._reserve(plan)
+        launched = None
         if plan:
-            self._forward(plan)
+            launched = self._forward(plan)
             self._prefilled_last = prefill
+        self._collect()  # the step before, while the GPU runs the one just launched
+        self._flight = launched
+        if not self.overlap:
+            self._collect()
         self._free_done()
         events, self._outbox = self._outbox, []
         return events
 
     def has_unfinished(self) -> bool:
-        return bool(self._waiting or self._running or self._outbox)
+        return bool(self._waiting or self._running or self._outbox or self._flight)
 
     def stats(self) -> dict:
         return {"preemptions": self.preemptions, "leaked_pages": self._leaked_pages(),
@@ -264,7 +298,7 @@ class Engine:
 
     def _publish(self, job: _Running) -> None:
         """Put the job's pages that have become full into the tree."""
-        full = job.cached // self.page_size
+        full = min(job.cached, job.known) // self.page_size  # a token not yet read cannot be a key
         if full <= job.shared:
             return
         final, unused, node = self.tree.insert(job.tokens[:full * self.page_size], job.pages[:full])
@@ -277,55 +311,90 @@ class Engine:
     def _reserve(self, plan: list[tuple[_Running, int]]) -> list[tuple[_Running, int]]:
         """Give each request in the plan the pages its new tokens need. Only a decode step can find the
         pool short: the newest running request is then preempted, which may be one in this plan, and
-        it is dropped from it."""
+        it is dropped from it. Tokens still on the GPU are read first, which may end requests and so
+        free enough pages."""
         for job, count in plan:
             if job.preempted:
                 continue
             need = self._pages_for(job, count)
-            while need > self._available():
+            while need > self._available() and not job.closed:
+                if self._flight is not None:
+                    self._collect()
+                    self._free_done()
+                    continue
                 self._preempt(self._running[-1])
                 if job.preempted:
                     break
-            if not job.preempted:
+            if not job.preempted and not job.closed:
                 job.pages += self._take(max(need, 0))
-        return [(job, count) for job, count in plan if not job.preempted]
+        return [(job, count) for job, count in plan if not job.preempted and not job.closed]
 
     def _preempt(self, job: _Running) -> None:
+        self._collect()  # it will be prefilled again from its tokens, so they must all be known
         self._running.remove(job)
         self._release(job)
         job.preempted = True
         self._waiting.appendleft(job)
         self.preemptions += 1
 
-    def _forward(self, plan: list[tuple[_Running, int]]) -> None:
-        """One forward pass over the planned pieces, padded to one width. A request that has now been
-        fed everything it knows gets its next token."""
+    def _forward(self, plan: list[tuple[_Running, int]]) -> _Flight | None:
+        """Launch one forward pass over the planned pieces, padded to one width. A request that is now
+        fed everything it has gets its next token."""
         width = max(count for _, count in plan)
-        ids = torch.tensor([job.tokens[job.cached:job.cached + count] + [0] * (width - count)
-                            for job, count in plan], device=self.device)
+        ids = to_device([job.tokens[job.cached:job.cached + count] + [0] * (width - count)
+                         for job, count in plan], self.device)
+        waiting = [(row, len(job.tokens) - 1 - job.cached, job.slot)  # inputs the CPU has not seen yet
+                   for row, (job, count) in enumerate(plan)
+                   if len(job.tokens) > job.known and job.cached + count == len(job.tokens)]
+        if waiting:
+            rows, columns, slots = (to_device(list(x), self.device) for x in zip(*waiting))
+            ids[rows, columns] = self._flight.on_device[slots]  # copied on the GPU, from the step before
         view = Paged(self.cache, [job.pages for job, _ in plan], [job.cached for job, _ in plan],
                      [count for _, count in plan], self.device)
-        last = torch.tensor([count - 1 for _, count in plan], device=self.device)
+        last = to_device([count - 1 for _, count in plan], self.device)
         logits = self.model(ids, cache=view, last=last)[:, 0]
         for job, count in plan:
             job.cached += count
             if self.prefix_cache:
                 self._publish(job)
         ready = [row for row, (job, _) in enumerate(plan) if job.pending == 0]
-        if ready:
-            self._emit([plan[row][0] for row in ready], logits[ready])
+        if not ready:
+            return None
+        return self._choose([plan[row][0] for row in ready], logits[to_device(ready, self.device)])
 
-    def _emit(self, jobs: list[_Running], logits: torch.Tensor) -> None:
-        """Pick one token per row, (rows, vocab) in, and report those of unfinished requests."""
-        greedy = logits.argmax(dim=-1).tolist()  # one read from the GPU for the whole batch
+    def _choose(self, jobs: list[_Running], logits: torch.Tensor) -> _Flight:
+        """Pick one token per row on the GPU, (rows, vocab) in, and start copying them to the CPU."""
+        tokens = logits.argmax(dim=-1)
         for row, job in enumerate(jobs):
             request = job.request
-            token = greedy[row]
             if request.temperature >= GREEDY_BELOW:
-                token = sample_token(logits[row], temperature=request.temperature, top_k=request.top_k,
-                                     top_p=request.top_p, generator=job.generator)
+                tokens[row] = sample_on_device(logits[row], temperature=request.temperature, top_k=request.top_k,
+                                               top_p=request.top_p, generator=job.generator)
+            job.slot = row
+            job.tokens.append(0)  # its value arrives later
+            if len(job.tokens) - len(request.input_ids) >= request.max_new_tokens:
+                job.done = True  # that was its last: no need to run it again
+        if not tokens.is_cuda:
+            return _Flight(jobs, tokens, tokens, None)
+        on_host = torch.empty(len(jobs), dtype=tokens.dtype, pin_memory=True)
+        on_host.copy_(tokens, non_blocking=True)
+        ready = torch.cuda.Event()
+        ready.record()
+        return _Flight(jobs, tokens, on_host, ready)
+
+    def _collect(self) -> None:
+        """Wait for the tokens of the step in flight, if there is one, and report them."""
+        flight, self._flight = self._flight, None
+        if flight is None:
+            return
+        if flight.ready is not None:
+            flight.ready.synchronize()
+        for job, token in zip(flight.jobs, flight.on_host.tolist()):
+            if job.closed:
+                continue
+            request = job.request
+            job.tokens[job.known] = token
             job.generated.append(token)
-            job.tokens.append(token)
             self._outbox.append(Event("token", request.uid, token=token))
             reason = None
             if not request.ignore_eos and token in self.eos:
@@ -333,5 +402,5 @@ class Engine:
             elif len(job.generated) >= request.max_new_tokens:
                 reason = "length"
             if reason:
-                job.done = True
+                job.done = job.closed = True
                 self._outbox.append(Event("finish", request.uid, reason=reason))

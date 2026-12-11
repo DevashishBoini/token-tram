@@ -1,0 +1,125 @@
+{
+  "label": "stage-07-overlap",
+  "name": "roofline",
+  "mode": "roofline",
+  "workload": "c3f71be127df",
+  "summary": {
+    "peak_gflops": 96301.16589212978,
+    "bandwidth_gb_s": 722.9997994132325,
+    "points": [
+      {
+        "batch": 1,
+        "length": 128,
+        "gflop": 1.224081408,
+        "gb": 1.208025088,
+        "intensity": 1.013291379590951,
+        "limit": "memory",
+        "floor_ms": 1.6708512076772375,
+        "step_ms": 12.93686612507372,
+        "busy_ms": 3.4767885625003383,
+        "of_ceiling_percent": 12.915424736744086,
+        "achieved_gflops": 94.61962396190636
+      },
+      {
+        "batch": 1,
+        "length": 512,
+        "gflop": 1.312161792,
+        "gb": 1.25206528,
+        "intensity": 1.0479979063072493,
+        "limit": "memory",
+        "floor_ms": 1.7317643532074878,
+        "step_ms": 16.619191437484915,
+        "busy_ms": 3.737646437499971,
+        "of_ceiling_percent": 10.42026839706208,
+        "achieved_gflops": 78.95461081460276
+      },
+      {
+        "batch": 1,
+        "length": 1024,
+        "gflop": 1.429602304,
+        "gb": 1.310785536,
+        "intensity": 1.0906454677266137,
+        "limit": "memory",
+        "floor_ms": 1.8129818805811548,
+        "step_ms": 18.06977212493166,
+        "busy_ms": 4.040790125000056,
+        "of_ceiling_percent": 10.033230458283997,
+        "achieved_gflops": 79.11567971726188
+      },
+      {
+        "batch": 1,
+        "length": 2048,
+        "gflop": 1.664483328,
+        "gb": 1.428226048,
+        "intensity": 1.16542008901941,
+        "limit": "memory",
+        "floor_ms": 1.975416935328489,
+        "step_ms": 17.109905875031473,
+        "busy_ms": 4.6773511250001425,
+        "of_ceiling_percent": 11.545457641653188,
+        "achieved_gflops": 97.2818518206453
+      },
+      {
+        "batch": 1,
+        "length": 4096,
+        "gflop": 2.134245376,
+        "gb": 1.663107072,
+        "intensity": 1.2832880167080427,
+        "limit": "memory",
+        "floor_ms": 2.300287044823157,
+        "step_ms": 16.145303500024966,
+        "busy_ms": 5.797885625000157,
+        "of_ceiling_percent": 14.247406651845226,
+        "achieved_gflops": 132.1898579358821
+      }
+    ]
+  },
+  "engine": {
+    "peak_memory_bytes": 9848584192,
+    "preemptions": 0,
+    "leaked_pages": 0,
+    "prefix_hit_rate": 0.0
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 2656 MiB, 42.70, 2730 MHz, 112.03 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 12197 MiB, 39.00, 225 MHz, 51.33 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-10T19:27:08+00:00",
+    "commit": "6a70068",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "torch": "2.15.0+cu132"
+  },
+  "config": {
+    "mode": "roofline",
+    "out": "results",
+    "label": "stage-07-overlap",
+    "name": "roofline",
+    "seed": 0,
+    "lengths": [
+      128,
+      512,
+      1024,
+      2048,
+      4096
+    ],
+    "batch_sizes": [
+      1
+    ],
+    "skip": 4,
+    "measure": 16,
+    "windows": 3,
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 1,
+    "kv_gib": 8.0,
+    "page_size": 16,
+    "no_overlap": false,
+    "no_prefix_cache": false,
+    "max_seq_len": 16384,
+    "prefill_budget": 512,
+    "schedule": "prefill-first"
+  }
+}
