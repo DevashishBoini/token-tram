@@ -1,41 +1,44 @@
 {
-  "label": "stage-04-chunked",
+  "label": "stage-06-prefix",
   "name": "ctx-512",
   "mode": "latency",
   "workload": "d2215701253f",
   "summary": {
     "prefill_ms": {
       "n": 5,
-      "mean": 20.443620400328655,
-      "p50": 20.79787199909333,
-      "p90": 21.452284400584176,
+      "mean": 19.575329199869884,
+      "p50": 19.71153399972536,
+      "p90": 20.243883800139884,
       "p99": null
     },
     "decode_step_ms": {
       "n": 315,
-      "mean": 16.64332925399307,
-      "p50": 16.26530299836304,
-      "p90": 18.7941685988335,
-      "p99": 27.245718663180025
+      "mean": 13.62951063491646,
+      "p50": 13.348217000384466,
+      "p90": 14.546056000108365,
+      "p99": 17.954061321215704
     },
     "batch_ms": {
       "n": 5,
-      "mean": 1068.9809702016646,
-      "p50": 1069.198322999,
-      "p90": 1099.2632568013505,
+      "mean": 878.2372457997553,
+      "p50": 874.8331719998532,
+      "p90": 894.583234399397,
       "p99": null
     }
   },
   "engine": {
-    "peak_memory_bytes": 5953968640
+    "peak_memory_bytes": 9846288384,
+    "preemptions": 0,
+    "leaked_pages": 0,
+    "prefix_hit_rate": 0.0
   },
   "gpu": {
-    "before": "NVIDIA GeForce RTX 5070 Ti, 7256 MiB, 42.80, 2760 MHz, 79.92 W",
-    "after": "NVIDIA GeForce RTX 5070 Ti, 7387 MiB, 44.90, 2932 MHz, 112.78 W"
+    "before": "NVIDIA GeForce RTX 5070 Ti, 11976 MiB, 41.50, 2482 MHz, 64.10 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 12169 MiB, 44.10, 2932 MHz, 110.66 W"
   },
   "environment": {
-    "timestamp": "2026-12-09T17:01:42+00:00",
-    "commit": "5d6de2f",
+    "timestamp": "2026-12-10T20:15:24+00:00",
+    "commit": "f222afb",
     "dirty": false,
     "python": "3.12.16",
     "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
@@ -44,7 +47,7 @@
   "config": {
     "mode": "latency",
     "out": "results",
-    "label": "stage-04-chunked",
+    "label": "stage-06-prefix",
     "name": "ctx-512",
     "seed": 0,
     "batch_size": 1,
@@ -56,6 +59,9 @@
     "device": null,
     "max_batch": 1,
     "kv_gib": 8.0,
+    "page_size": 16,
+    "no_prefix_cache": false,
+    "max_seq_len": 16384,
     "prefill_budget": 512,
     "schedule": "prefill-first"
   }

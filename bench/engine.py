@@ -35,6 +35,7 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--max-batch", type=int, default=256, help="most requests running together")
     group.add_argument("--kv-gib", type=float, default=8.0, help="GPU memory for the KV cache")
     group.add_argument("--page-size", type=int, default=16, help="tokens per KV cache page")
+    group.add_argument("--no-prefix-cache", action="store_true", help="do not reuse the pages of earlier prompts")
     group.add_argument("--max-seq-len", type=int, default=16384, help="longest prompt plus output accepted")
     group.add_argument("--prefill-budget", type=int, default=512, help="prompt tokens prefilled per step")
     group.add_argument("--schedule", choices=("prefill-first", "alternate"), default="prefill-first",
@@ -61,7 +62,8 @@ class TokenTram:
         num_pages = int(args.kv_gib * 2**30) // (per_token * args.page_size)
         self.core = Core(model, device, cfg.eos_token_ids, args.max_batch,
                          min(args.max_seq_len, (num_pages - 1) * args.page_size),
-                         args.prefill_budget, args.schedule, num_pages, args.page_size)
+                         args.prefill_budget, args.schedule, num_pages, args.page_size,
+                         prefix_cache=not args.no_prefix_cache)
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size
@@ -98,6 +100,9 @@ class TokenTram:
     def reset(self, keep_cache: bool = False) -> None:
         assert not self.has_unfinished(), "reset only between runs"
         self._uids.clear()
+        self.core.reset_stats()
+        if not keep_cache:
+            self.core.flush_prefix_cache()
         if self.cuda:
             self.torch.cuda.reset_peak_memory_stats()
 

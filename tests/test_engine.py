@@ -201,8 +201,8 @@ def test_any_page_size_gives_the_right_tokens_and_returns_every_page(model, page
     events = run(engine, requests, every=2)
     for r in requests:
         assert tokens(events, r.uid) == reference(model, r)
-    assert engine.stats() == {"preemptions": 0, "leaked_pages": 0}
-    assert engine.cache.free_count() == engine.cache.num_pages - 1
+    assert engine.stats()["preemptions"] == 0 and engine.stats()["leaked_pages"] == 0
+    assert engine.cache.free_count() + engine.tree.cached_pages() == engine.cache.num_pages - 1
 
 
 @pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
@@ -216,7 +216,7 @@ def test_a_pool_too_small_for_the_batch_preempts_and_still_gives_the_right_token
         assert tokens(events, r.uid) == reference(model, r)
         assert finish(events, r.uid).reason == "length"
     assert engine.preemptions > 0
-    assert engine.stats()["leaked_pages"] == 0 and engine.cache.free_count() == 13
+    assert engine.stats()["leaked_pages"] == 0 and engine.cache.free_count() + engine.tree.cached_pages() == 13
 
 
 def test_a_request_is_preempted_after_it_started_decoding_and_continues_where_it_was(model):
@@ -242,9 +242,77 @@ def test_aborting_a_request_returns_its_pages(model, uid):
     engine.abort(uid)
     while engine.has_unfinished():
         engine.step()
-    assert engine.stats()["leaked_pages"] == 0 and engine.cache.free_count() == engine.cache.num_pages - 1
+    assert engine.stats()["leaked_pages"] == 0
+    assert engine.cache.free_count() + engine.tree.cached_pages() == engine.cache.num_pages - 1
 
 
 def test_a_pool_that_cannot_hold_one_full_request_is_refused(model):
     with pytest.raises(ValueError, match="pool"):
         Engine(model, "cpu", max_seq_len=64, page_size=4, num_pages=10)
+
+
+def shared_prompts(prefix_len=17, count=5, seed=8):
+    generator = torch.Generator().manual_seed(seed)
+    prefix = torch.randint(0, CFG.vocab_size, (prefix_len,), generator=generator).tolist()
+    return [prefix + torch.randint(0, CFG.vocab_size, (3 + i,), generator=generator).tolist() for i in range(count)]
+
+
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+@pytest.mark.parametrize("budget", [5, 512])
+def test_requests_sharing_a_prefix_get_the_right_tokens_and_hit_the_cache(model, schedule, budget):
+    requests = [Request(f"r{i}", p, 5) for i, p in enumerate(shared_prompts())]
+    engine = Engine(model, "cpu", max_batch=3, page_size=4, prefill_budget=budget, schedule=schedule)
+    events = run(engine, requests, every=4)  # each starts after the one before has filled the prefix
+    for r in requests:
+        assert tokens(events, r.uid) == reference(model, r)
+    stats = engine.stats()
+    assert stats["leaked_pages"] == 0 and stats["prefix_hit_rate"] > 0.4
+
+
+def test_a_repeated_prompt_computes_only_its_last_page(model):
+    prompt = shared_prompts(prefix_len=16, count=1)[0]  # 19 tokens: four full pages of 4, then 3
+    engine = Engine(model, "cpu", page_size=4)
+    first = run(engine, [Request("a", prompt, 3)])
+    engine.add_request(Request("b", prompt, 3))
+    fed = []
+    real = engine.model.forward
+    engine.model.forward = lambda ids, *args, **kw: (fed.append(ids.shape[1]), real(ids, *args, **kw))[1]
+    try:
+        events = []
+        while engine.has_unfinished():
+            events += engine.step()
+    finally:
+        del engine.model.forward
+    assert fed[0] == 3 and tokens(events, "b") == tokens(first, "a")  # 16 of 19 tokens were cached
+
+
+def test_the_prefix_cache_can_be_switched_off_and_flushed(model):
+    prompt = shared_prompts()[0]
+    off = Engine(model, "cpu", page_size=4, prefix_cache=False)
+    run(off, [Request("a", prompt, 3), Request("b", prompt, 3)], every=6)
+    assert off.stats()["prefix_hit_rate"] == 0.0
+    on = Engine(model, "cpu", page_size=4)
+    run(on, [Request("a", prompt, 3)])
+    assert on.tree.cached_pages() > 0  # the finished request's full pages are kept
+    on.flush_prefix_cache()
+    assert on.tree.cached_pages() == 0 and on.cache.free_count() == on.cache.num_pages - 1
+
+
+def test_cached_pages_are_evicted_only_when_the_free_list_is_empty(model):
+    engine = Engine(model, "cpu", max_batch=1, max_seq_len=32, page_size=4, num_pages=11)  # ten pages
+    run(engine, [Request("a", shared_prompts()[0], 3)])
+    cached = engine.tree.cached_pages()
+    assert cached > 0 and engine.cache.free_count() == 10 - cached
+    engine._take(engine.cache.free_count())  # the free list is used first
+    assert engine.tree.cached_pages() == cached
+    engine._take(1)  # then the end of a cached branch
+    assert engine.tree.cached_pages() == cached - 1
+
+
+def test_a_pool_squeezed_into_preemptions_still_gives_the_right_tokens_with_the_prefix_cache(model):
+    requests = [Request(f"r{i}", p, 6) for i, p in enumerate(shared_prompts(count=6))]
+    engine = Engine(model, "cpu", max_batch=4, max_seq_len=32, page_size=4, num_pages=14, prefill_budget=8)
+    events = run(engine, requests, every=1)
+    for r in requests:
+        assert tokens(events, r.uid) == reference(model, r)
+    assert engine.stats()["leaked_pages"] == 0

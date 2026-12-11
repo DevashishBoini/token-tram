@@ -1,4 +1,10 @@
-"""Stage 05, paged KV cache: the cache is a pool of fixed-size pages, and a request holds only the pages
+"""Stage 06, prefix cache: full pages of the KV cache are kept in a radix tree over their tokens
+(impl/radix_cache.py), after their request ends, until the room is needed. A request whose prompt starts with
+tokens that are already cached uses those pages and prefills only the rest. A page goes into the tree as soon
+as it is full, after a prefill piece or a decode step, so a request can share the pages of one that is still
+running. When a request is preempted its pages usually stay cached, so it comes back cheaply.
+
+The cache is a pool of fixed-size pages (stage 05), and a request holds only the pages
 its tokens fill. There are no rows to reserve, so a request needs memory for the tokens it has, not for
 the longest it might reach, and a request that ends hands its pages back with no data to move. If the
 pool runs dry, the newest running request is preempted: its pages are freed, and it goes back to the front
@@ -30,6 +36,7 @@ import torch
 from torch import nn
 
 from impl.kv_cache import Paged
+from impl.radix_cache import Node, RadixCache
 from impl.sampling import GREEDY_BELOW, sample_token
 
 
@@ -64,6 +71,9 @@ class _Running:
     tokens: list[int]  # the prompt, then every token generated so far
     generated: list[int] = field(default_factory=list)
     pages: list[int] = field(default_factory=list)  # the pages that hold its cached tokens
+    shared: int = 0  # the first `shared` of those pages belong to the prefix tree, not to this request
+    node: Node | None = None  # where they end in the tree: locked while the request runs
+    counted: bool = False  # its prompt is in the prefix hit statistics
     cached: int = 0  # tokens whose keys and values are in the cache
     preempted: bool = False  # sent back to the queue during this step
     done: bool = False  # finished: its pages are freed before the step returns
@@ -81,7 +91,8 @@ class _Running:
 class Engine:
     def __init__(self, model: nn.Module, device: str, eos_token_ids: Sequence[int] = (),
                  max_batch: int = 8, max_seq_len: int = 1024, prefill_budget: int = 512,
-                 schedule: str = "prefill-first", num_pages: int | None = None, page_size: int = 16):
+                 schedule: str = "prefill-first", num_pages: int | None = None, page_size: int = 16,
+                 prefix_cache: bool = True):
         if schedule not in SCHEDULES:
             raise ValueError(f"schedule must be one of {SCHEDULES}, got {schedule!r}")
         if prefill_budget < 1:
@@ -101,7 +112,10 @@ class Engine:
         self.page_size = page_size
         with torch.inference_mode():  # the steps write it in inference mode
             self.cache = model.new_cache(num_pages, page_size)
+        self.prefix_cache = prefix_cache
+        self.tree = RadixCache(page_size)  # stays empty if the prefix cache is off
         self.preemptions = 0
+        self._hit_tokens = self._prompt_tokens = 0  # prompt tokens found cached, and prompt tokens admitted
         self._waiting: deque[_Running] = deque()
         self._running: list[_Running] = []  # in the order they were admitted
         self._outbox: list[Event] = []
@@ -120,7 +134,7 @@ class Engine:
         job = next((j for j in self._running if j.request.uid == uid), None)
         if job is not None:
             self._running.remove(job)
-            self.cache.give(job.pages)
+            self._release(job)
         else:
             job = next((j for j in self._waiting if j.request.uid == uid), None)
             if job is None:
@@ -150,17 +164,41 @@ class Engine:
         return bool(self._waiting or self._running or self._outbox)
 
     def stats(self) -> dict:
-        return {"preemptions": self.preemptions, "leaked_pages": self._leaked_pages()}
+        return {"preemptions": self.preemptions, "leaked_pages": self._leaked_pages(),
+                "prefix_hit_rate": self._hit_tokens / self._prompt_tokens if self._prompt_tokens else 0.0}
+
+    def reset_stats(self) -> None:
+        self.preemptions = self._hit_tokens = self._prompt_tokens = 0
+
+    def flush_prefix_cache(self) -> None:
+        """Forget every cached prefix that no running request is using."""
+        self.cache.give(self.tree.evict(self.tree.evictable_pages()))
 
     def _leaked_pages(self) -> int:
-        """Pages out of the pool that no request holds: nonzero only after a bug, once all is idle."""
-        held = sum(len(job.pages) for job in self._running)
+        """Pages out of the pool that neither the tree nor a running request holds: nonzero only after a bug."""
+        held = sum(len(job.pages) - job.shared for job in self._running) + self.tree.cached_pages()
         return self.cache.num_pages - 1 - self.cache.free_count() - held
+
+    def _available(self) -> int:
+        """Pages that can be handed out: the free ones, and cached ones nobody is using."""
+        return self.cache.free_count() + self.tree.evictable_pages()
+
+    def _take(self, n: int) -> list[int]:
+        """n pages, evicting cached prefixes only if the free list is short."""
+        if n > self.cache.free_count():
+            self.cache.give(self.tree.evict(n - self.cache.free_count()))
+        return self.cache.take(n)
+
+    def _release(self, job: _Running) -> None:
+        """The job lets go of its pages: its own go back to the pool, the tree's stay cached."""
+        self.cache.give(job.pages[job.shared:])
+        self.tree.unlock(job.node)
+        job.pages, job.shared, job.node, job.cached = [], 0, None, 0
 
     def _free_done(self) -> None:
         for job in [job for job in self._running if job.done]:
             self._running.remove(job)
-            self.cache.give(job.pages)
+            self._release(job)
 
     def _pages_for(self, job: _Running, count: int) -> int:
         """Pages job still needs to hold `count` more tokens."""
@@ -183,28 +221,58 @@ class Engine:
         """Spend the token budget: on unfinished prompts first, then on waiting requests that fit.
         A piece is cut to the pages that are free, and never takes pages from a running request:
         a prompt that does not fit waits for requests to finish."""
-        left, spare, plan = self.prefill_budget, self.cache.free_count(), []
+        left, promised, plan = self.prefill_budget, 0, []  # promised: pages this plan will take
         size = self.page_size
         for job in self._running:
             if job.decoding or left <= 0:
                 continue
-            take = min(job.pending, left, len(job.pages) * size - job.cached + spare * size)
+            take = min(job.pending, left, len(job.pages) * size - job.cached
+                       + (self._available() - promised) * size)
             if take > 0:
                 plan.append((job, take))
                 left -= take
-                spare -= max(self._pages_for(job, take), 0)
+                promised += max(self._pages_for(job, take), 0)
         while left > 0 and self._waiting and len(self._running) < self.max_batch:
             job = self._waiting[0]
-            take = min(job.pending, left, (spare - len(self._running)) * size)  # keep a page free per running request
+            self._match(job)  # takes hold of the cached pages, which no longer count as spare
+            # keep a page free for each running request
+            take = min(job.pending, left, (self._available() - promised - len(self._running)) * size)
             if take <= 0:
+                self._release(job)
                 break
             self._waiting.popleft()
             job.preempted = False
             self._running.append(job)
+            if not job.counted:
+                job.counted = True
+                self._hit_tokens += job.cached
+                self._prompt_tokens += len(job.request.input_ids)
             plan.append((job, take))
             left -= take
-            spare -= self._pages_for(job, take)
+            promised += self._pages_for(job, take)
         return plan
+
+    def _match(self, job: _Running) -> None:
+        """Start the job from the longest cached prefix of its tokens, always leaving at least one
+        token to compute: the last position's logits are what the step is for."""
+        if not self.prefix_cache:
+            return
+        job.node, pages = self.tree.match(job.tokens[:-1])
+        self.tree.lock(job.node)
+        job.pages, job.shared = list(pages), len(pages)
+        job.cached = len(pages) * self.page_size
+
+    def _publish(self, job: _Running) -> None:
+        """Put the job's pages that have become full into the tree."""
+        full = job.cached // self.page_size
+        if full <= job.shared:
+            return
+        final, unused, node = self.tree.insert(job.tokens[:full * self.page_size], job.pages[:full])
+        self.tree.lock(node)  # before unlocking the old node, which lies on the same path
+        self.tree.unlock(job.node)
+        self.cache.give(unused)  # another request cached the same tokens first: use its pages
+        job.pages[:full] = final
+        job.node, job.shared = node, full
 
     def _reserve(self, plan: list[tuple[_Running, int]]) -> list[tuple[_Running, int]]:
         """Give each request in the plan the pages its new tokens need. Only a decode step can find the
@@ -214,18 +282,18 @@ class Engine:
             if job.preempted:
                 continue
             need = self._pages_for(job, count)
-            while need > self.cache.free_count():
+            while need > self._available():
                 self._preempt(self._running[-1])
                 if job.preempted:
                     break
             if not job.preempted:
-                job.pages += self.cache.take(max(need, 0))
+                job.pages += self._take(max(need, 0))
         return [(job, count) for job, count in plan if not job.preempted]
 
     def _preempt(self, job: _Running) -> None:
         self._running.remove(job)
-        self.cache.give(job.pages)
-        job.pages, job.cached, job.preempted = [], 0, True
+        self._release(job)
+        job.preempted = True
         self._waiting.appendleft(job)
         self.preemptions += 1
 
@@ -241,6 +309,8 @@ class Engine:
         logits = self.model(ids, cache=view, last=last)[:, 0]
         for job, count in plan:
             job.cached += count
+            if self.prefix_cache:
+                self._publish(job)
         ready = [row for row, (job, _) in enumerate(plan) if job.pending == 0]
         if ready:
             self._emit([plan[row][0] for row in ready], logits[ready])

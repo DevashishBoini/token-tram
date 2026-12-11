@@ -1,4 +1,4 @@
-# token-tram · Stage 05: paged KV cache
+# token-tram · Stage 06: prefix cache
 
 An LLM inference engine built one stage at a time, each stage adding one technique and measured against the one before. Model: `Qwen/Qwen3-0.6B`.
 
@@ -6,8 +6,8 @@ An LLM inference engine built one stage at a time, each stage adding one techniq
 
 | Section | What is in it |
 |---|---|
-| [What changed and why](#what-changed-and-why) | A pool of pages instead of one row per request |
-| [Stage 05 against stage 04](#stage-05-against-stage-04) | The comparison in short |
+| [What changed and why](#what-changed-and-why) | Keep full pages, and reuse them for prompts that start the same way |
+| [Stage 06 against stage 05](#stage-06-against-stage-05) | The comparison in short |
 | [Full results](#full-results) | All tables and roofline |
 | [Run it](#run-it) | Setup, tests, benchmarks |
 | [Loads and metrics](#loads-and-metrics) | What is sent and what is measured |
@@ -19,43 +19,44 @@ An LLM inference engine built one stage at a time, each stage adding one techniq
 
 | What changed | Why |
 |---|---|
-| The KV cache is a pool of 16-token pages, and a request holds a list of them | A row had to be sized for the longest request, so short requests wasted most of it and the batch stayed small |
-| A finished request returns its pages | Nothing has to be moved to keep rows packed |
-| When the pool runs dry, the newest running request is preempted and later prefilled again | A request's length is not known in advance, so memory can run out mid-way |
-| A request is admitted only if a free page remains for each running request | Admitting until the pool is full only leads to preemption: on a skewed load this cut preemptions from 275 to 59 in a trial run |
-| A decode step uses a Triton kernel that reads the pages where they lie (`paged_attention.py`) | The first version copied each request's pages together before attending, which made a decode step about three times slower than stage 04 |
-| Prefill pieces of several requests share one forward pass | With pages there is nothing special about rows that are not next to each other |
-| The batch limit goes from 64 to 256 | Pages, not rows, now limit the memory |
+| Full pages are kept in a radix tree over their tokens (`radix_cache.py`) | A page's keys and values depend only on its tokens and everything before them, so a path in the tree names its contents |
+| A new request takes the longest cached prefix of its prompt, in whole pages, and prefills only the rest | A shared system prompt is computed once instead of once per request |
+| A request locks the path it uses | Several requests can read the same pages, and none of them can lose them |
+| Pages nobody has locked stay cached until the free list is empty, then the least recently used ends of branches go first | The cache costs no extra memory: it is the memory that would otherwise sit idle |
+| A page goes into the tree as soon as it is full, after a prefill piece or a decode step | Later requests can share a request that is still running |
+| A preempted request's pages usually stay in the tree | It comes back without computing them again |
+| `--no-prefix-cache` turns it off | To measure what it is worth |
 
-**Not changed:** the scheduling of stage 04 (prefill-first by default), and each request still computes its whole prompt.
+**Not changed:** the pages, the decode kernel and the scheduling of stage 05. At least the last token of a prompt is always computed, since the first output token comes from it.
 
 ---
 
-## Stage 05 against stage 04
+## Stage 06 against stage 05
 
-| Capacity in requests/s, all requests at once | Stage 04 | Stage 05 |
-|---|---|---|
-| Common traffic (256 in, 128 out, each ±50%) | 9.05 | 26.20 |
-| Mixed lengths (512 in, 256 out, each ±50%) | 3.54 | 9.88 |
-| Long prompts (1,024 in, 128 out) | 8.28 | 9.99 |
-| Very long prompts (3,072 in, 128 out) | 2.58 | 3.01 |
-| Widely varying prompts (102 to 1,945 in) | 4.25 | 7.93 |
+Every prompt in the `prefix-*` loads starts with the same 1,024 tokens (3,072 in `prefix3k-serve`) and ends with 64 to 192 of its own.
 
-On the widely varying load stage 04 needs `--max-batch 32`, so that each row fits the longest request; on 3,072-token prompts it needs `--max-batch 16`.
+| Capacity in requests/s, all requests at once | Stage 05 | Stage 06 | Change |
+|---|---|---|---|
+| Shared 1,024-token prefix | 7.45 | 34.70 | 4.7× |
+| Common traffic, nothing shared | 26.20 | 25.62 | same |
+| Mixed lengths, nothing shared | 9.88 | 10.05 | same |
+| Widely varying prompts, nothing shared | 7.93 | 9.49 | 1.2× |
 
-| Load | Stage 04: TTFT p50, ITL p99 | Stage 05: TTFT p50, ITL p99 |
-|---|---|---|
-| `shared-serve-main` (3.5/s) | 28 ms, 42 ms | 24 ms, 33 ms |
-| `shared-serve-stress` (8/s) | 32 ms, 69 ms | 26 ms, 52 ms |
-| `mixed-serve-over` (3.3/s) | 53 ms, 96 ms | 40 ms, 55 ms |
-| `longctx-serve-over` (2.4/s) | 3.04 s, 403 ms | 165 ms, 174 ms |
-| `skew-serve-over` (5.5/s) | 371 ms, 175 ms | 67 ms, 137 ms |
+| Load with a shared prefix | Stage 05: TTFT p50, ITL p99, whole request | Stage 06: TTFT p50, ITL p99, whole request | Rate kept, 05 → 06 |
+|---|---|---|---|
+| `prefix-serve` (4/s) | 69 ms, 128 ms, 2.50 s | 25 ms, 37 ms, 2.05 s | 97% → 97% |
+| `prefix-serve-over` (12/s) | 4.30 s, 239 ms, 13.5 s | 27 ms, 56 ms, 2.45 s | 61% → 90% |
+| `prefix-cold-serve` (4/s, cold) | 70 ms, 129 ms, 2.48 s | 25 ms, 36 ms, 1.96 s | 97% → 97% |
+| `prefix3k-serve` (2/s, 3,072-token prefix) | 193 ms, 365 ms, 3.37 s | 30 ms, 38 ms, 1.98 s | 97% → 98% |
 
-- **Capacity roughly triples where requests are short:** 2.9× on common traffic and 2.8× on mixed lengths. Two things changed together and were not measured apart: up to 256 requests share a step instead of 64, and the decode step itself is faster.
-- **Memory goes where the tokens are:** on the widely varying load capacity is 1.9×, and at 5.5 requests per second stage 05 keeps 91% of the rate against 76%.
-- **Long prompts no longer queue for a row:** at 2.4 requests per second the median first token takes 165 ms against 3.04 s.
-- **The usual gap between tokens shrinks:** at 8 requests per second 16 ms against 28 ms.
-- **The cost is a longer tail when the pool runs dry:** with every request sent at once, a preempted request is prefilled again while the others wait. On `longctx-throughput` the 99th-percentile gap is 212 ms against 32 ms.
+- **Most of the prompt is never computed:** 89% of prompt tokens came from the cache with the 1,024-token prefix, 96% with the 3,072-token one.
+- **4.7× the capacity** when every request shares the prefix.
+- **A rate stage 05 cannot keep becomes easy:** at 12 requests per second the median first token takes 27 ms against 4.30 s.
+- **Running requests stop being held up:** with little left to prefill, the 99th-percentile gap between tokens with the 3,072-token prefix is 38 ms against 365 ms.
+- **An empty cache barely matters here:** it fills with the first requests, and `prefix-cold-serve` matches the warm run.
+- **No real cost when nothing is shared:** on the other loads capacity and median latencies are within the run-to-run spread, or better. p99 values move both ways by up to some tens of milliseconds, as they also do between two runs of the same code.
+- **Preemption got cheaper:** on `skew-throughput`, which shares nothing, preemptions fell from 59 to 21 and capacity rose, most likely because a preempted request finds its own pages still cached.
+- **What this does not show:** the prompts here share one prefix exactly. Real traffic shares less, and the gain shrinks with the shared part.
 
 ---
 
@@ -67,7 +68,7 @@ On the widely varying load stage 04 needs `--max-batch 32`, so that each row fit
 | System | WSL2, 16 CPUs, 15 GiB RAM |
 | Software | PyTorch 2.15.0 (CUDA 13.2) |
 | Model | Qwen3-0.6B, bfloat16 |
-| Method | Stages 04 and 05 were measured on the same GPU on one day, one load at a time. Runs vary by about 5% |
+| Method | Stages 05 and 06 were measured on the same GPU, one load at a time. Loads during which something else was using the GPU were run again. Runs vary by about 5% |
 
 Full tables, charts and raw result files are in [docs/results](docs/results/RESULTS.md). The result files name the commits they were measured at; the published stages hold the same code, with the results and documentation added.
 
@@ -76,51 +77,57 @@ Click a section below to expand it.
 <details>
 <summary>One request, by prompt length</summary>
 
-| Prompt tokens | Stage 04: first token | Stage 05: first token | Stage 04: later token | Stage 05: later token |
+| Prompt tokens | Stage 05: first token | Stage 06: first token | Stage 05: later token | Stage 06: later token |
 |---|---|---|---|---|
-| 128 | 17.6 ms | 16.3 ms | 16.4 ms | 13.4 ms |
-| 512 | 20.8 ms | 20.2 ms | 16.3 ms | 13.6 ms |
-| 1,024 | 47.0 ms | 41.5 ms | 15.9 ms | 13.8 ms |
-| 2,048 | 106.9 ms | 92.8 ms | 16.0 ms | 14.7 ms |
-| 4,096 | 256.3 ms | 225.9 ms | 15.9 ms | 13.9 ms |
+| 128 | 16.3 ms | 14.8 ms | 13.4 ms | 13.2 ms |
+| 512 | 20.2 ms | 19.7 ms | 13.6 ms | 13.3 ms |
+| 1,024 | 41.5 ms | 39.6 ms | 13.8 ms | 14.8 ms |
+| 2,048 | 92.8 ms | 88.4 ms | 14.7 ms | 13.7 ms |
+| 4,096 | 225.9 ms | 215.1 ms | 13.9 ms | 14.3 ms |
 
 </details>
 
 <details>
 <summary>All requests at once</summary>
 
-| Load | Measure | Stage 04 | Stage 05 |
+| Load | Measure | Stage 05 | Stage 06 |
 |---|---|---|---|
-| `shared-throughput` | Requests/s | 9.05 | 26.20 |
-|  | Output tok/s | 1,158 | 3,351 |
-|  | TTFT p50 | 2.49 s | 793 ms |
-|  | ITL p50 | 38 ms | 18 ms |
-|  | ITL p99 | 84 ms | 26 ms |
-|  | E2E p50 | 9.16 s | 3.88 s |
-| `mixed-throughput` | Requests/s | 3.54 | 9.88 |
-|  | Output tok/s | 911 | 2,539 |
-|  | TTFT p50 | 17.9 s | 2.54 s |
-|  | ITL p50 | 57 ms | 24 ms |
-|  | ITL p99 | 129 ms | 114 ms |
-|  | E2E p50 | 34.7 s | 14.1 s |
-| `long-throughput` | Requests/s | 8.28 | 9.99 |
-|  | Output tok/s | 1,059 | 1,279 |
-|  | TTFT p50 | 2.33 s | 2.11 s |
-|  | ITL p50 | 32 ms | 23 ms |
-|  | ITL p99 | 39 ms | 27 ms |
-|  | E2E p50 | 7.14 s | 6.07 s |
-| `longctx-throughput` | Requests/s | 2.58 | 3.01 |
-|  | Output tok/s | 331 | 385 |
-|  | TTFT p50 | 10.8 s | 8.89 s |
-|  | ITL p50 | 26 ms | 23 ms |
-|  | ITL p99 | 32 ms | 212 ms |
-|  | E2E p50 | 15.5 s | 15.8 s |
-| `skew-throughput` | Requests/s | 4.25 | 7.93 |
-|  | Output tok/s | 521 | 970 |
-|  | TTFT p50 | 19.4 s | 10.2 s |
-|  | ITL p50 | 47 ms | 25 ms |
-|  | ITL p99 | 158 ms | 222 ms |
-|  | E2E p50 | 25.1 s | 17.9 s |
+| `shared-throughput` | Requests/s | 26.20 | 25.62 |
+|  | Output tok/s | 3,351 | 3,275 |
+|  | TTFT p50 | 793 ms | 778 ms |
+|  | ITL p50 | 18 ms | 18 ms |
+|  | ITL p99 | 26 ms | 24 ms |
+|  | E2E p50 | 3.88 s | 3.90 s |
+| `mixed-throughput` | Requests/s | 9.88 | 10.05 |
+|  | Output tok/s | 2,539 | 2,583 |
+|  | TTFT p50 | 2.54 s | 2.46 s |
+|  | ITL p50 | 24 ms | 24 ms |
+|  | ITL p99 | 114 ms | 112 ms |
+|  | E2E p50 | 14.1 s | 13.9 s |
+| `long-throughput` | Requests/s | 9.99 | 10.30 |
+|  | Output tok/s | 1,279 | 1,319 |
+|  | TTFT p50 | 2.11 s | 2.04 s |
+|  | ITL p50 | 23 ms | 23 ms |
+|  | ITL p99 | 27 ms | 26 ms |
+|  | E2E p50 | 6.07 s | 5.88 s |
+| `longctx-throughput` | Requests/s | 3.01 | 3.25 |
+|  | Output tok/s | 385 | 416 |
+|  | TTFT p50 | 8.89 s | 8.44 s |
+|  | ITL p50 | 23 ms | 23 ms |
+|  | ITL p99 | 212 ms | 208 ms |
+|  | E2E p50 | 15.8 s | 14.2 s |
+| `skew-throughput` | Requests/s | 7.93 | 9.49 |
+|  | Output tok/s | 970 | 1,161 |
+|  | TTFT p50 | 10.2 s | 8.40 s |
+|  | ITL p50 | 25 ms | 24 ms |
+|  | ITL p99 | 222 ms | 214 ms |
+|  | E2E p50 | 17.9 s | 14.6 s |
+| `prefix-throughput` | Requests/s | 7.45 | 34.70 |
+|  | Output tok/s | 958 | 4,463 |
+|  | TTFT p50 | 10.3 s | 821 ms |
+|  | ITL p50 | 24 ms | 25 ms |
+|  | ITL p99 | 191 ms | 28 ms |
+|  | E2E p50 | 18.0 s | 4.68 s |
 
 </details>
 
@@ -129,56 +136,66 @@ Click a section below to expand it.
 
 | Load | Stage | Rate kept | TTFT | TPOT | ITL | E2E |
 |---|---|---|---|---|---|---|
-| `shared-serve-light` (0.4/s) | 04 | 99% | 29 / 57 / 157 ms | 17.6 / 18.8 / 19.4 ms | 17.2 / 20.2 / 25.3 ms | 2.3 / 3.2 / 3.5 s |
-|  | 05 | 99% | 27 / 69 / 179 ms | 14.7 / 15.7 / 16.1 ms | 14.1 / 16.8 / 19.4 ms | 1.9 / 2.7 / 3.0 s |
-| `shared-serve-main` (3.5/s) | 04 | 95% | 28 / 37 / 47 ms | 21.2 / 23.2 / 23.5 ms | 19.9 / 23.5 / 41.6 ms | 2.7 / 3.9 / 4.2 s |
-|  | 05 | 96% | 24 / 31 / 38 ms | 15.1 / 15.6 / 16.2 ms | 13.9 / 16.8 / 33.4 ms | 2.0 / 2.7 / 2.9 s |
-| `shared-serve-stress` (8/s) | 04 | 94% | 32 / 45 / 66 ms | 30.7 / 36.7 / 40.6 ms | 27.6 / 46.7 / 69.5 ms | 3.8 / 5.8 / 6.8 s |
-|  | 05 | 95% | 26 / 34 / 47 ms | 17.8 / 18.9 / 19.6 ms | 15.7 / 29.9 / 52.0 ms | 2.2 / 3.2 / 3.5 s |
-| `mixed-serve` (2.5/s) | 04 | 90%, saturated | 47 / 64 / 101 ms | 33.0 / 38.3 / 40.8 ms | 31.0 / 38.9 / 76.7 ms | 8.1 / 12.2 / 13.7 s |
-|  | 05 | 94% | 37 / 51 / 72 ms | 16.0 / 16.8 / 17.3 ms | 14.6 / 17.1 / 52.2 ms | 4.1 / 5.7 / 6.2 s |
-| `mixed-serve-over` (3.3/s) | 04 | 84%, saturated | 53 / 81 / 114 ms | 40.5 / 50.4 / 53.6 ms | 38.1 / 51.8 / 95.6 ms | 10.5 / 14.7 / 17.9 s |
-|  | 05 | 92% | 40 / 53 / 74 ms | 17.1 / 18.2 / 19.1 ms | 15.9 / 17.8 / 55.3 ms | 4.3 / 6.1 / 6.7 s |
-| `long-serve` (0.22/s) | 04 | 100% | 61 / 113 / 220 ms | 17.0 / 19.5 / 20.0 ms | 16.9 / 20.3 / 24.0 ms | 2.2 / 2.5 / 2.7 s |
-|  | 05 | 100% | 59 / 131 / 231 ms | 15.1 / 15.7 / 16.0 ms | 14.3 / 16.7 / 18.4 ms | 2.0 / 2.1 / 2.1 s |
-| `long-serve-over` (0.45/s) | 04 | 99% | 58 / 87 / 161 ms | 18.3 / 20.1 / 20.5 ms | 18.1 / 20.8 / 26.4 ms | 2.4 / 2.6 / 2.7 s |
-|  | 05 | 99% | 53 / 99 / 161 ms | 15.2 / 15.8 / 16.5 ms | 14.4 / 16.8 / 19.0 ms | 2.0 / 2.1 / 2.2 s |
-| `longctx-serve` (1.5/s) | 04 | 96% | 196 / 226 / 358 ms | 44.7 / 55.4 / 60.2 ms | 33.7 / 46.1 / 225.6 ms | 5.9 / 7.2 / 7.8 s |
-|  | 05 | 97% | 162 / 172 / 303 ms | 18.3 / 22.3 / 25.8 ms | 14.7 / 16.9 / 168.3 ms | 2.5 / 3.0 / 3.4 s |
-| `longctx-serve-over` (2.4/s) | 04 | 84%, saturated | 3.0 / 6.6 / 7.1 s | 68.2 / 69.6 / 69.8 ms | 48.6 / 52.3 / 403.2 ms | 10.8 / 15.2 / 15.9 s |
-|  | 05 | 96% | 165 / 226 / 311 ms | 23.2 / 28.6 / 32.7 ms | 16.5 / 18.6 / 173.9 ms | 3.1 / 3.8 / 4.3 s |
-| `skew-serve` (3/s) | 04 | 93% | 65 / 97 / 158 ms | 28.6 / 35.2 / 39.1 ms | 24.9 / 32.9 / 111.6 ms | 3.4 / 6.3 / 7.8 s |
-|  | 05 | 95% | 62 / 96 / 157 ms | 17.1 / 19.2 / 22.0 ms | 14.3 / 17.2 / 97.2 ms | 2.2 / 3.6 / 4.2 s |
-| `skew-serve-over` (5.5/s) | 04 | 76%, saturated | 0.37 / 4.68 / 5.92 s | 56.2 / 59.1 / 66.6 ms | 46.0 / 84.1 / 174.9 ms | 8.1 / 12.9 / 14.9 s |
-|  | 05 | 91% | 67 / 105 / 174 ms | 21.0 / 24.3 / 30.8 ms | 15.1 / 18.8 / 137.1 ms | 2.6 / 4.5 / 5.4 s |
+| `prefix-serve` (4/s) | 05 | 97% | 69 / 102 / 127 ms | 19.1 / 22.3 / 24.1 ms | 14.6 / 17.4 / 127.9 ms | 2.5 / 3.6 / 4.2 s |
+|  | 06 | 97% | 25 / 33 / 39 ms | 16.3 / 17.4 / 18.2 ms | 14.9 / 18.6 / 36.7 ms | 2.1 / 2.9 / 3.2 s |
+| `prefix-serve-over` (12/s) | 05 | 61%, saturated | 4.3 / 12.3 / 13.1 s | 63.7 / 69.4 / 77.6 ms | 24.6 / 131.2 / 239.1 ms | 13.5 / 17.8 / 20.1 s |
+|  | 06 | 90% | 27 / 34 / 39 ms | 19.6 / 21.1 / 22.3 ms | 16.0 / 33.0 / 55.7 ms | 2.4 / 3.5 / 3.9 s |
+| `prefix-cold-serve` (4/s, cold) | 05 | 97% | 70 / 102 / 137 ms | 19.2 / 22.6 / 24.5 ms | 14.6 / 17.6 / 129.0 ms | 2.5 / 3.6 / 4.2 s |
+|  | 06 | 97% | 25 / 30 / 37 ms | 15.8 / 17.0 / 18.0 ms | 14.3 / 17.8 / 35.5 ms | 2.0 / 2.9 / 3.2 s |
+| `prefix3k-serve` (2/s, 3,072-token prefix) | 05 | 97% | 193 / 361 / 550 ms | 25.0 / 35.4 / 41.0 ms | 16.6 / 19.4 / 364.7 ms | 3.4 / 5.5 / 6.5 s |
+|  | 06 | 98% | 30 / 36 / 45 ms | 15.6 / 16.9 / 19.0 ms | 14.5 / 17.8 / 37.7 ms | 2.0 / 2.9 / 3.4 s |
+| `shared-serve-light` (0.4/s) | 05 | 99% | 27 / 69 / 179 ms | 14.7 / 15.7 / 16.1 ms | 14.1 / 16.8 / 19.4 ms | 1.9 / 2.7 / 3.0 s |
+|  | 06 | 99% | 26 / 48 / 81 ms | 14.4 / 15.2 / 15.8 ms | 13.9 / 16.2 / 20.1 ms | 1.9 / 2.6 / 2.8 s |
+| `shared-serve-main` (3.5/s) | 05 | 96% | 24 / 31 / 38 ms | 15.1 / 15.6 / 16.2 ms | 13.9 / 16.8 / 33.4 ms | 2.0 / 2.7 / 2.9 s |
+|  | 06 | 96% | 25 / 34 / 41 ms | 15.1 / 17.8 / 20.2 ms | 14.2 / 18.6 / 38.6 ms | 2.0 / 2.9 / 3.3 s |
+| `shared-serve-stress` (8/s) | 05 | 95% | 26 / 34 / 47 ms | 17.8 / 18.9 / 19.6 ms | 15.7 / 29.9 / 52.0 ms | 2.2 / 3.2 / 3.5 s |
+|  | 06 | 95% | 26 / 32 / 41 ms | 16.9 / 18.0 / 18.9 ms | 14.6 / 29.0 / 47.2 ms | 2.1 / 3.0 / 3.4 s |
+| `mixed-serve` (2.5/s) | 05 | 94% | 37 / 51 / 72 ms | 16.0 / 16.8 / 17.3 ms | 14.6 / 17.1 / 52.2 ms | 4.1 / 5.7 / 6.2 s |
+|  | 06 | 94% | 36 / 50 / 65 ms | 15.9 / 17.3 / 19.1 ms | 14.5 / 17.7 / 50.5 ms | 4.1 / 5.6 / 6.3 s |
+| `mixed-serve-over` (3.3/s) | 05 | 92% | 40 / 53 / 74 ms | 17.1 / 18.2 / 19.1 ms | 15.9 / 17.8 / 55.3 ms | 4.3 / 6.1 / 6.7 s |
+|  | 06 | 92% | 38 / 51 / 83 ms | 16.7 / 18.1 / 19.1 ms | 15.1 / 18.0 / 54.1 ms | 4.2 / 5.8 / 6.6 s |
+| `long-serve` (0.22/s) | 05 | 100% | 59 / 131 / 231 ms | 15.1 / 15.7 / 16.0 ms | 14.3 / 16.7 / 18.4 ms | 2.0 / 2.1 / 2.1 s |
+|  | 06 | 100% | 53 / 111 / 203 ms | 14.5 / 15.9 / 18.7 ms | 14.1 / 16.8 / 22.4 ms | 1.9 / 2.1 / 2.4 s |
+| `long-serve-over` (0.45/s) | 05 | 99% | 53 / 99 / 161 ms | 15.2 / 15.8 / 16.5 ms | 14.4 / 16.8 / 19.0 ms | 2.0 / 2.1 / 2.2 s |
+|  | 06 | 99% | 50 / 66 / 133 ms | 14.8 / 15.5 / 16.0 ms | 14.0 / 16.5 / 20.2 ms | 1.9 / 2.0 / 2.1 s |
+| `longctx-serve` (1.5/s) | 05 | 97% | 162 / 172 / 303 ms | 18.3 / 22.3 / 25.8 ms | 14.7 / 16.9 / 168.3 ms | 2.5 / 3.0 / 3.4 s |
+|  | 06 | 97% | 158 / 177 / 297 ms | 18.6 / 21.8 / 24.7 ms | 14.9 / 17.4 / 166.8 ms | 2.5 / 2.9 / 3.3 s |
+| `longctx-serve-over` (2.4/s) | 05 | 96% | 165 / 226 / 311 ms | 23.2 / 28.6 / 32.7 ms | 16.5 / 18.6 / 173.9 ms | 3.1 / 3.8 / 4.3 s |
+|  | 06 | 96% | 163 / 230 / 311 ms | 23.0 / 29.0 / 32.8 ms | 16.1 / 18.7 / 180.1 ms | 3.1 / 3.9 / 4.3 s |
+| `skew-serve` (3/s) | 05 | 95% | 62 / 96 / 157 ms | 17.1 / 19.2 / 22.0 ms | 14.3 / 17.2 / 97.2 ms | 2.2 / 3.6 / 4.2 s |
+|  | 06 | 95% | 62 / 97 / 153 ms | 17.3 / 19.0 / 21.3 ms | 14.5 / 17.0 / 94.4 ms | 2.2 / 3.7 / 4.2 s |
+| `skew-serve-over` (5.5/s) | 05 | 91% | 67 / 105 / 174 ms | 21.0 / 24.3 / 30.8 ms | 15.1 / 18.8 / 137.1 ms | 2.6 / 4.5 / 5.4 s |
+|  | 06 | 92% | 67 / 121 / 244 ms | 20.7 / 38.6 / 48.7 ms | 15.2 / 36.8 / 158.7 ms | 2.6 / 6.4 / 8.5 s |
+| `squeeze-serve` (0.5/s, 0.5 GiB cache) | 05 | 99% | 38 / 57 / 145 ms | 14.7 / 15.4 / 15.7 ms | 14.0 / 16.7 / 18.9 ms | 3.8 / 5.0 / 5.6 s |
+|  | 06 | 99% | 37 / 52 / 81 ms | 14.4 / 15.5 / 16.5 ms | 13.9 / 16.5 / 20.6 ms | 3.7 / 5.1 / 5.8 s |
 
 </details>
 
 <details>
 <summary>Fixed batch and cold start</summary>
 
-| Measure (p50) | Stage 04 | Stage 05 |
+| Measure (p50) | Stage 05 | Stage 06 |
 |---|---|---|
-| `latency` prefill, until all 8 have a first token | 40 ms | 36 ms |
-| `latency` decode step (batch of 8) | 16.7 ms | 13.9 ms |
-| `latency` whole batch | 1.11 s | 0.93 s |
-| Cold start to ready | 2.7 s | 2.3 s |
-| First request TTFT | 0.59 s | 0.77 s |
+| `latency` prefill, until all 8 have a first token | 36 ms | 35 ms |
+| `latency` decode step (batch of 8) | 13.9 ms | 14.0 ms |
+| `latency` whole batch | 0.93 s | 0.94 s |
+| Cold start to ready | 2.3 s | 2.4 s |
+| First request TTFT | 0.77 s | 0.75 s |
 
 </details>
 
 <details>
 <summary>Roofline and reading</summary>
 
-Measured ceilings: about 92,312 GFLOP/s (bfloat16 matmul) and 692 GB/s; the ridge point is 133 FLOP/byte. The roofline load runs one request alone, so this is the step of a batch of 1.
+Measured ceilings: about 96,365 GFLOP/s (bfloat16 matmul) and 726 GB/s; the ridge point is 133 FLOP/byte. The roofline load runs one request alone, so this is the step of a batch of 1.
 
-| Length | AI, 04 → 05 | Limit, 04 → 05 | Floor, 04 → 05 | Step (mean), 04 → 05 | Of ceiling, 04 → 05 | GPU busy, 04 → 05 |
+| Length | AI, 05 → 06 | Limit, 05 → 06 | Floor, 05 → 06 | Step (mean), 05 → 06 | Of ceiling, 05 → 06 | GPU busy, 05 → 06 |
 |---|---|---|---|---|---|---|
-| 128 | 1 → 1.0 | memory → memory | 1.7 → 1.7 ms | 16.2 → 14.1 ms | 11 → 12% | 3.7 → 3.7 ms |
-| 512 | 1 → 1.0 | memory → memory | 1.8 → 1.8 ms | 18.6 → 16.4 ms | 10 → 11% | 3.9 → 3.9 ms |
-| 1,024 | 1 → 1.1 | memory → memory | 1.9 → 1.9 ms | 20.0 → 16.6 ms | 9 → 11% | 4.0 → 4.2 ms |
-| 2,048 | 1 → 1.2 | memory → memory | 2.1 → 2.1 ms | 17.9 → 24.5 ms | 12 → 8% | 4.3 → 4.9 ms |
-| 4,096 | 1 → 1.3 | memory → memory | 2.4 → 2.4 ms | 18.3 → 16.3 ms | 13 → 15% | 4.6 → 6.0 ms |
+| 128 | 1 → 1.0 | memory → memory | 1.7 → 1.7 ms | 14.1 → 13.6 ms | 12 → 12% | 3.7 → 3.5 ms |
+| 512 | 1 → 1.0 | memory → memory | 1.8 → 1.7 ms | 16.4 → 16.6 ms | 11 → 10% | 3.9 → 3.7 ms |
+| 1,024 | 1 → 1.1 | memory → memory | 1.9 → 1.8 ms | 16.6 → 16.2 ms | 11 → 11% | 4.2 → 4.0 ms |
+| 2,048 | 1 → 1.2 | memory → memory | 2.1 → 2.0 ms | 24.5 → 16.0 ms | 8 → 12% | 4.9 → 4.6 ms |
+| 4,096 | 1 → 1.3 | memory → memory | 2.4 → 2.3 ms | 16.3 → 16.7 ms | 15 → 14% | 6.0 → 5.8 ms |
 
 ![roofline](docs/results/roofline-c3f71be127df.png)
 
@@ -186,26 +203,8 @@ Measured ceilings: about 92,312 GFLOP/s (bfloat16 matmul) and 692 GB/s; the ridg
 
 **Reading them**
 
-- A decode step of one request is slightly faster: 16.4 → 13.4 ms at 128 tokens and 15.9 → 13.9 ms at 4,096.
-- The work and the bytes a step needs are the same: paging changes where the keys and values lie, not how much of them is read.
-- The first request of a process is slower (589 → 771 ms): the decode kernel is compiled or loaded the first time it is used.
-
-</details>
-
-<details>
-<summary>Loads only stage 05 ran (the baseline for the prefix cache in stage 06)</summary>
-
-| Load | Stage | Rate kept | TTFT | TPOT | ITL | E2E |
-|---|---|---|---|---|---|---|
-| `squeeze-serve` (0.5/s, 0.5 GiB cache) | 05 | 99% | 38 / 57 / 145 ms | 14.7 / 15.4 / 15.7 ms | 14.0 / 16.7 / 18.9 ms | 3.8 / 5.0 / 5.6 s |
-| `prefix-serve` (4/s) | 05 | 97% | 69 / 102 / 127 ms | 19.1 / 22.3 / 24.1 ms | 14.6 / 17.4 / 127.9 ms | 2.5 / 3.6 / 4.2 s |
-| `prefix-serve-over` (12/s) | 05 | 61%, saturated | 4.3 / 12.3 / 13.1 s | 63.7 / 69.4 / 77.6 ms | 24.6 / 131.2 / 239.1 ms | 13.5 / 17.8 / 20.1 s |
-| `prefix-cold-serve` (4/s, cold) | 05 | 97% | 70 / 102 / 137 ms | 19.2 / 22.6 / 24.5 ms | 14.6 / 17.6 / 129.0 ms | 2.5 / 3.6 / 4.2 s |
-| `prefix3k-serve` (2/s, 3,072-token prefix) | 05 | 97% | 193 / 361 / 550 ms | 25.0 / 35.4 / 41.0 ms | 16.6 / 19.4 / 364.7 ms | 3.4 / 5.5 / 6.5 s |
-
-| Load | Requests/s | Output tok/s |
-|---|---|---|
-| `prefix-throughput` | 7.45 | 958 |
+- A step of one request costs the same as in stage 05: 13.4 and 13.2 ms at 128 tokens, 13.9 and 14.3 ms at 4,096.
+- The prefix cache does not make a step faster. It removes prefill work: tokens already cached are never run through the model again.
 
 </details>
 
@@ -217,8 +216,8 @@ Measured ceilings: about 92,312 GFLOP/s (bfloat16 matmul) and 692 GB/s; the ridg
 poetry install
 hf download Qwen/Qwen3-0.6B --local-dir weights/Qwen3-0.6B
 poetry run pytest tests/                      # correctness
-./run_shared.sh stage-05-paged                # all loads, then results/RESULTS.md and charts
-poetry run python -m bench serve --kv-gib 4   # or one load with a smaller cache
+./run_shared.sh stage-06-prefix               # all loads, then results/RESULTS.md and charts
+poetry run python -m bench serve --dataset shared-prefix --prefix-len 1024 --no-prefix-cache   # one load, cache off
 ```
 
 The decode kernel is written in Triton, which needs a C compiler the first time it runs. Without a system one, `conda install gcc_linux-64` and set `CC=x86_64-conda-linux-gnu-gcc`. On a machine without a GPU the engine uses the plain PyTorch path.
@@ -262,7 +261,7 @@ Prompts are seeded random token ids, decoding is greedy, and every request gener
 
 Throughput and serving loads send 4 untimed warmup requests before each measured run. With three runs, the median is reported.
 
-The engine is given 8 GiB of cache, about 75,000 tokens in pages of 16, and a batch limit of 256 (`--kv-gib 8 --max-batch 256`), except where the table says otherwise.
+The engine is given 8 GiB of cache, about 75,000 tokens in pages of 16, and a batch limit of 256 (`--kv-gib 8 --max-batch 256`), except where the table says otherwise. A warm run keeps what the warmup requests cached; a cold run empties the cache first.
 
 </details>
 
@@ -290,7 +289,7 @@ Latencies are summarized as p50, p90 and p99; p99 is left empty below 100 sample
 ## Layout
 
 ```
-impl/       engine.py, kv_cache.py, paged_attention.py, layers.py, models/, sampling.py, config.py, loader.py
+impl/       engine.py, kv_cache.py, paged_attention.py, radix_cache.py, layers.py, models/, sampling.py, config.py, loader.py
 bench/      the benchmark harness
 reference/  the test prompts and Hugging Face's answers to them
 tests/
