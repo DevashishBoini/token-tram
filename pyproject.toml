@@ -7,9 +7,10 @@ dependencies = [
     "transformers",
     "matplotlib",
     "fastapi",
-    "uvicorn",
+    "uvicorn[standard]",
+    "tokenizers",
+    "aiohttp",
     "httpx",
-    "pyzmq",
 ]
 
 [dependency-groups]

@@ -30,6 +30,9 @@ class Engine(Protocol):
 
 def add_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("engine")
+    group.add_argument("--backend", choices=("tram", "http"), default="tram",
+                       help="token-tram called directly, or an OpenAI-compatible server at --url")
+    group.add_argument("--url", default="http://127.0.0.1:8000", help="the server, with --backend http")
     group.add_argument("--model", default="weights/Qwen3-0.6B")
     group.add_argument("--device", default=None, help="cuda if available, else cpu")
     group.add_argument("--max-batch", type=int, default=256, help="most requests running together")
@@ -49,7 +52,7 @@ class TokenTram:
         # imported here so that `python -m bench --help` and `report` need no torch
         import torch
 
-        from impl.engine import Engine as Core
+        from impl.engine import engine_for_memory
         from impl.loader import load_model
 
         self.torch = torch
@@ -58,14 +61,10 @@ class TokenTram:
         start = time.perf_counter()
         model = load_model(args.model, device=device)
         loaded = time.perf_counter()
-        cfg = model.config
-        # what one token costs: K and V, for every layer and KV head; the budget is cut into pages
-        per_token = 2 * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * next(model.parameters()).element_size()
-        num_pages = int(args.kv_gib * 2**30) // (per_token * args.page_size)
-        self.core = Core(model, device, cfg.eos_token_ids, args.max_batch,
-                         min(args.max_seq_len, (num_pages - 1) * args.page_size),
-                         args.prefill_budget, args.schedule, num_pages, args.page_size,
-                         prefix_cache=not args.no_prefix_cache, overlap=not args.no_overlap)
+        self.core = engine_for_memory(model, device, max_batch=args.max_batch, kv_gib=args.kv_gib,
+                                      page_size=args.page_size, max_seq_len=args.max_seq_len,
+                                      prefill_budget=args.prefill_budget, schedule=args.schedule,
+                                      prefix_cache=not args.no_prefix_cache, overlap=not args.no_overlap)
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size
@@ -113,5 +112,9 @@ class TokenTram:
                 **self.core.stats()}
 
 
-def from_args(args: argparse.Namespace) -> TokenTram:
-    return TokenTram(args)
+def from_args(args: argparse.Namespace) -> Engine:
+    if args.backend == "tram":
+        return TokenTram(args)
+    from bench.http import HTTPEngine
+
+    return HTTPEngine(args)

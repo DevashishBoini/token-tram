@@ -1,17 +1,19 @@
-# token-tram · Stage 08: fused kernels
+# token-tram · Stage 09: HTTP serving
 
-[Overview](https://github.com/DevashishBoini/token-tram) · [Write-up and charts](https://devashish-boini.vercel.app/projects/token-tram) · [← Stage 07](https://github.com/DevashishBoini/token-tram/tree/stage-07) · [Stage 09 →](https://github.com/DevashishBoini/token-tram/tree/stage-09)
+[Overview](https://github.com/DevashishBoini/token-tram) · [Write-up and charts](https://devashish-boini.vercel.app/projects/token-tram) · [← Stage 08](https://github.com/DevashishBoini/token-tram/tree/stage-08) · [Stage 10 →](https://github.com/DevashishBoini/token-tram/tree/stage-10)
 
 An LLM inference engine built one stage at a time, each stage adding one technique and measured against the one before. Model: `Qwen/Qwen3-0.6B`.
+
+This stage puts a server in front of the engine, and measures it against vLLM and SGLang over the same protocol.
 
 ## Contents
 
 | Section | What is in it |
 |---|---|
-| [What changed and why](#what-changed-and-why) | Fewer, larger kernel launches |
-| [Stage 08 against stage 07](#stage-08-against-stage-07) | What it gains and what it costs |
-| [Full results](#full-results) | All tables and roofline |
-| [Run it](#run-it) | Setup, tests, benchmarks |
+| [What changed and why](#what-changed-and-why) | The server |
+| [token-tram against vLLM and SGLang](#token-tram-against-vllm-and-sglang) | The comparison, and what it can and cannot say |
+| [Full results](#full-results) | All tables |
+| [Run it](#run-it) | Setup, server, tests, benchmarks |
 | [Loads and metrics](#loads-and-metrics) | What is sent and what is measured |
 | [Layout](#layout) | Folders in the repo |
 
@@ -19,44 +21,60 @@ An LLM inference engine built one stage at a time, each stage adding one techniq
 
 ## What changed and why
 
-A step of stage 07 spent most of its time on the CPU, launching kernels one by one: a profile of a decode step found about 1,370 launches, taking 11.1 ms of 11.6 ms.
-
 | What changed | Why |
 |---|---|
-| Each small operation is one Triton kernel (`impl/kernels.py`): adding the residual with the next norm, the norm and rotation of queries and keys with the KV cache write, attention, and the MLP's activation | A norm written in PyTorch is eight launches and a rotary embedding six |
-| `q`, `k`, `v` are one matrix multiplication, and so are `gate` and `up` | They multiply the same input |
-| The tokens of a step lie one after another, with no padding | A short prompt piece no longer costs as much as the longest one |
-| One attention kernel reads the KV pages where they lie, for prompt pieces and for decoding | Both kinds of token can then share a step |
-| `mixed` is the default schedule: every request that can decode does, and prompt pieces fill the rest of the budget | A prefill step no longer holds back the requests that are decoding |
-| The kernels are compiled when the engine starts | The first request used to pay for it |
+| `impl/server.py`: OpenAI-style `/v1/completions`, streaming or not | So the engine can be used, and compared as it would be used |
+| The engine runs in its own process (`impl/worker.py`), connected by a pipe | Parsing requests and writing replies must not hold the interpreter while a step is being launched |
+| Text is decoded piece by piece (`impl/tokenizer.py`) | Decoding all tokens again for every new one grows with the square of the output |
+| A client that goes away has its request aborted | Its pages and its place in the batch are needed by others |
+| `bench/http.py` and `run_serving.sh` | One load generator for all three servers |
 
-**Not changed:** the pages, the prefix cache and overlap. The changes were measured together, so how much each one gives is not known.
+**Not changed:** the engine of stage 08, except that a finished request reports how much of its prompt was cached.
 
 ---
 
-## Stage 08 against stage 07
+## token-tram against vLLM and SGLang
 
-| Output tokens/s, all requests at once | Stage 07 | Stage 08 | Change |
-|---|---|---|---|
-| Common traffic (256 in, 128 out, each ±50%) | 4,112 | 8,536 | +108% |
-| Mixed lengths (512 in, 256 out, each ±50%) | 3,200 | 6,136 | +92% |
-| Long prompts (1,024 in, 128 out) | 1,580 | 3,125 | +98% |
-| Very long prompts (3,072 in, 128 out) | 519 | 954 | +84% |
-| Widely varying prompts (102 to 1,945 in) | 1,440 | 2,539 | +76% |
-| Shared 1,024-token prefix | 5,415 | 8,047 | +49% |
+**All three over HTTP, on the same GPU, with CUDA graphs and torch.compile off.**
 
-| Load, at a rate | First token p50, 07 → 08 | Gap between tokens p50, 07 → 08 | Whole request p50, 07 → 08 |
-|---|---|---|---|
-| `shared-serve-main` | 32 ms → 10.2 ms | 12.0 ms → 3.7 ms | 1.73 s → 497 ms |
-| `mixed-serve` | 40 ms → 14.6 ms | 11.7 ms → 3.7 ms | 3.31 s → 1.04 s |
-| `long-serve` | 44 ms → 25 ms | 11.5 ms → 3.9 ms | 1.60 s → 569 ms |
-| `longctx-serve` | 134 ms → 80 ms | 11.4 ms → 4.4 ms | 1.93 s → 650 ms |
-| `prefix-serve` | 33 ms → 10.5 ms | 11.7 ms → 3.7 ms | 1.64 s → 489 ms |
-| `squeeze-serve` | 38 ms → 12.8 ms | 11.2 ms → 3.6 ms | 3.14 s → 983 ms |
+| Output tokens/s, all sent at once | token-tram | vLLM | SGLang | token-tram, called directly |
+|---|---|---|---|---|
+| Common traffic (256 in, 128 out, each ±50%) | 7,372 | 5,236 | 5,181 | 8,536 |
+| Mixed lengths (512 in, 256 out, each ±50%) | 5,547 | 4,834 | 4,447 | 6,136 |
+| Long prompts (1,024 in, 128 out) | 2,717 | 2,533 | 2,419 | 3,125 |
+| Very long prompts (3,072 in, 128 out) | 857 | 915 | 848 | 954 |
+| Widely varying prompts (102 to 1,945 in) | 2,583 | 2,368 | 1,487 | 2,539 |
+| Shared 1,024-token prefix | 8,128 | 6,796 | 6,942 | 8,047 |
 
-- **Throughput is 49 to 108% higher,** and the gaps between tokens are about a third of what they were.
-- **The first request of a process is much faster** (877 ms → 56 ms), and **starting takes longer** (1.9 → 3.4 s), because the kernels are compiled then.
-- **The cost in code:** the engine now relies on kernels written for this model family. Machines without a GPU use a plain PyTorch path.
+| Load | First token p50: token-tram / vLLM / SGLang | Time per token p50: token-tram / vLLM / SGLang |
+|---|---|---|
+| `shared-serve-main` | 14.6 / 32 / 31 ms | 4.3 / 10.6 / 10.7 ms |
+| `mixed-serve` | 20 / 38 / 38 ms | 4.6 / 10.8 / 11.1 ms |
+| `long-serve` | 24 / 39 / 40 ms | 4.4 / 10.3 / 10.0 ms |
+| `longctx-serve` | 96 / 109 / 100 ms | 5.3 / 10.9 / 12.2 ms |
+| `skew-serve` | 30 / 50 / 53 ms | 4.6 / 10.6 / 11.7 ms |
+| `prefix-serve` | 14.8 / 32 / 31 ms | 4.5 / 10.5 / 10.7 ms |
+| `squeeze-serve` | 17.5 / 31 / 36 ms | 4.3 / 9.2 / 10.0 ms |
+
+- **Time per token at a rate** was 4.3 to 5.6 ms for token-tram, 9.2 to 11.1 ms for vLLM and 10.0 to 13.8 ms for SGLang, over the 16 serving loads.
+- **Throughput:** token-tram was ahead on five of the six loads, by 7 to 41% over vLLM. On very long prompts vLLM was ahead by 6%.
+- **The slowest first tokens are not always ahead:** token-tram's p99 time to first token was higher than the best of the other two on 5 of the 16 serving loads (`long-serve`, `long-serve-over`, `longctx-serve-over`, `shared-serve-light`, `squeeze-serve`), for example 117 ms against 58 ms on `squeeze-serve`.
+- **What HTTP costs token-tram:** 10 to 14% of its throughput on four loads, compared with calling the engine directly, and nothing on the shared-prefix and widely varying loads.
+- **SGLang on widely varying prompts** measured far below its other results here (1,487 tokens/s). Later runs with CUDA graphs on gave 2,200 to 2,650, so do not read much into that one number.
+
+### What was matched, and what was not
+
+| Matched | Not matched |
+|---|---|
+| GPU, model, bfloat16 | Kernels: token-tram's are written for this model family; vLLM and SGLang use their Triton attention and their own other operations |
+| KV cache memory (8 GiB, 74,898 tokens), page size 16 | Scheduling: token-tram and vLLM put prefill and decode in one step, SGLang does not |
+| 256 requests at once, 512 prompt tokens per step | Features: vLLM and SGLang support far more models and request options |
+| Prefix cache on, overlap or async scheduling on | |
+| The same requests, client and measurements | |
+
+**This is not how vLLM and SGLang are deployed.** With CUDA graphs on, both would be faster; that was not measured.
+
+The three were also asked for 32 greedy tokens on 8 prompts: token-tram's reply was the same as vLLM's on 7 and as SGLang's on 5, and vLLM's and SGLang's were the same on 5. In bfloat16, different kernels break near-ties differently, and the counts move by one or two between runs.
 
 ---
 
@@ -65,143 +83,115 @@ A step of stage 07 spent most of its time on the CPU, launching kernels one by o
 | Setup | Details |
 |---|---|
 | GPU | RTX 5070 Ti (16 GB) |
-| System | WSL2, 16 CPUs, 15 GiB RAM |
-| Software | PyTorch 2.15.0 (CUDA 13.2) |
+| System | WSL2, 16 CPUs, 15 GiB RAM; servers and load generator on the same machine |
+| Software | token-tram on PyTorch 2.15.0; vLLM 0.35.0 on PyTorch 2.14.0; SGLang 1.0.0 on PyTorch 2.14.1 |
 | Model | Qwen3-0.6B, bfloat16 |
-| Method | Stage 07 was measured again on the same day and GPU as stage 08. Each load ran once, so small differences mean little. Some stage 07 loads ran with about 14% of the GPU busy with other work |
+| Method | A new server for each load, the three taking turns. Throughput loads are the median of 3 runs, serving loads one run. The GPU also drives the Windows desktop, which keeps it about 10% busy |
 
-Full tables, charts and raw result files are in [docs/results](docs/results/RESULTS.md). The result files name the commits they were measured at; the published stages hold the same code, with the results and documentation added.
+Full tables, charts and raw result files are in [docs/results](docs/results/RESULTS.md): `0-token-tram-direct` is stage 08, called directly; the other three are over HTTP. The change column there is against the row above. The result files name the commits they were measured at; the published stage holds the same code, with the results and documentation added.
 
 Click a section below to expand it.
 
 <details>
-<summary>One request, by prompt length</summary>
-
-| Prompt tokens | Stage 07: first token | Stage 08: first token | Stage 07: later token | Stage 08: later token |
-|---|---|---|---|---|
-| 128 | 24.0 ms | 8.6 ms | 11.0 ms | 4.0 ms |
-| 512 | 28.4 ms | 9.4 ms | 11.5 ms | 4.7 ms |
-| 1,024 | 38.2 ms | 18.5 ms | 13.4 ms | 3.7 ms |
-| 2,048 | 79.1 ms | 41.5 ms | 11.2 ms | 3.8 ms |
-| 4,096 | 188.3 ms | 102.0 ms | 11.2 ms | 5.1 ms |
-
-</details>
-
-<details>
 <summary>All requests at once</summary>
 
-| Load | Measure | Stage 07 | Stage 08 |
-|---|---|---|---|
-| `shared-throughput` | Requests/s | 32.16 | 66.76 |
-|  | Output tok/s | 4,112 | 8,536 |
-|  | TTFT p50 | 664 ms | 299 ms |
-|  | ITL p50 | 14.7 ms | 8.4 ms |
-|  | ITL p99 | 20 ms | 12.7 ms |
-|  | E2E p50 | 3.16 s | 1.47 s |
-| `mixed-throughput` | Requests/s | 12.45 | 23.88 |
-|  | Output tok/s | 3,200 | 6,136 |
-|  | TTFT p50 | 2.06 s | 1.36 s |
-|  | ITL p50 | 19.0 ms | 13.7 ms |
-|  | ITL p99 | 89 ms | 19.4 ms |
-|  | E2E p50 | 11.18 s | 5.88 s |
-| `long-throughput` | Requests/s | 12.34 | 24.42 |
-|  | Output tok/s | 1,580 | 3,125 |
-|  | TTFT p50 | 1.72 s | 1.34 s |
-|  | ITL p50 | 19.0 ms | 15.5 ms |
-|  | ITL p99 | 26 ms | 17.6 ms |
-|  | E2E p50 | 4.94 s | 3.35 s |
-| `longctx-throughput` | Requests/s | 4.06 | 7.46 |
-|  | Output tok/s | 519 | 954 |
-|  | TTFT p50 | 6.77 s | 3.52 s |
-|  | ITL p50 | 18.5 ms | 19.8 ms |
-|  | ITL p99 | 169 ms | 23 ms |
-|  | E2E p50 | 11.34 s | 6.15 s |
-| `skew-throughput` | Requests/s | 11.77 | 20.75 |
-|  | Output tok/s | 1,440 | 2,539 |
-|  | TTFT p50 | 6.64 s | 3.34 s |
-|  | ITL p50 | 19.3 ms | 19.5 ms |
-|  | ITL p99 | 177 ms | 24 ms |
-|  | E2E p50 | 11.64 s | 5.88 s |
-| `prefix-throughput` | Requests/s | 42.11 | 62.58 |
-|  | Output tok/s | 5,415 | 8,047 |
-|  | TTFT p50 | 710 ms | 404 ms |
-|  | ITL p50 | 19.6 ms | 14.9 ms |
-|  | ITL p99 | 22 ms | 25 ms |
-|  | E2E p50 | 3.83 s | 2.49 s |
+| Load | Measure | token-tram | vLLM | SGLang |
+|---|---|---|---|---|
+| `shared-throughput` | Requests/s, median (lowest to highest) | 57.7 (56.6 to 58.5) | 40.9 (38.9 to 41.0) | 40.5 (40.4 to 41.0) |
+|  | Output tok/s | 7,372 | 5,236 | 5,181 |
+|  | TTFT p50 | 376 ms | 501 ms | 473 ms |
+|  | E2E p50 | 1.69 s | 2.09 s | 2.41 s |
+| `mixed-throughput` | Requests/s, median (lowest to highest) | 21.6 (21.5 to 21.6) | 18.8 (18.7 to 18.9) | 17.3 (16.7 to 17.7) |
+|  | Output tok/s | 5,547 | 4,834 | 4,447 |
+|  | TTFT p50 | 1577 ms | 1645 ms | 3043 ms |
+|  | E2E p50 | 6.53 s | 6.74 s | 7.17 s |
+| `long-throughput` | Requests/s, median (lowest to highest) | 21.2 (21.2 to 21.2) | 19.8 (19.6 to 20.0) | 18.9 (18.3 to 18.9) |
+|  | Output tok/s | 2,717 | 2,533 | 2,419 |
+|  | TTFT p50 | 1502 ms | 1508 ms | 1143 ms |
+|  | E2E p50 | 3.87 s | 3.77 s | 3.21 s |
+| `longctx-throughput` | Requests/s, median (lowest to highest) | 6.7 (6.7 to 6.7) | 7.1 (7.1 to 7.2) | 6.6 (6.6 to 6.6) |
+|  | Output tok/s | 857 | 915 | 848 |
+|  | TTFT p50 | 3937 ms | 3597 ms | 4186 ms |
+|  | E2E p50 | 6.85 s | 6.14 s | 6.89 s |
+| `skew-throughput` | Requests/s, median (lowest to highest) | 21.1 (21.0 to 21.1) | 19.3 (19.3 to 19.5) | 12.1 (12.1 to 12.2) |
+|  | Output tok/s | 2,583 | 2,368 | 1,487 |
+|  | TTFT p50 | 3723 ms | 3669 ms | 6321 ms |
+|  | E2E p50 | 5.96 s | 5.81 s | 10.29 s |
+| `prefix-throughput` | Requests/s, median (lowest to highest) | 63.2 (63.0 to 63.6) | 52.8 (52.7 to 53.0) | 54.0 (52.5 to 54.7) |
+|  | Output tok/s | 8,128 | 6,796 | 6,942 |
+|  | TTFT p50 | 448 ms | 564 ms | 467 ms |
+|  | E2E p50 | 2.49 s | 2.64 s | 2.93 s |
 
 </details>
 
 <details>
 <summary>Serving (p50 / p90 / p99)</summary>
 
-| Load | Stage | Rate kept | TTFT | TPOT | ITL | E2E |
+| Load | Engine | Rate kept | TTFT | TPOT | ITL | E2E |
 |---|---|---|---|---|---|---|
-| `shared-serve-light` (0.4/s) | 07 | 100% | 29 / 42 / 162 ms | 11.9 / 12.6 / 13.5 ms | 11.6 / 13.7 / 15.6 ms | 1.59 / 2.20 / 2.40 s |
-|  | 08 | 100% | 13.6 / 29 / 72 ms | 4.3 / 7.1 / 12.6 ms | 4.2 / 6.3 / 17.0 ms | 0.61 / 0.85 / 1.73 s |
-| `shared-serve-main` (3.5/s) | 07 | 97% | 32 / 39 / 44 ms | 12.9 / 13.5 / 13.9 ms | 12.0 / 14.3 / 27 ms | 1.73 / 2.35 / 2.52 s |
-|  | 08 | 99% | 10.2 / 13.7 / 18.9 ms | 3.8 / 4.1 / 4.5 ms | 3.7 / 4.4 / 5.5 ms | 0.50 / 0.68 / 0.75 s |
-| `shared-serve-stress` (8/s) | 07 | 96% | 33 / 40 / 45 ms | 13.7 / 15.0 / 16.0 ms | 12.2 / 16.2 / 30 ms | 1.74 / 2.45 / 2.79 s |
-|  | 08 | 99% | 10.6 / 12.9 / 14.3 ms | 3.9 / 4.2 / 4.4 ms | 3.8 / 4.5 / 5.5 ms | 0.49 / 0.70 / 0.77 s |
-| `mixed-serve` (2.5/s) | 07 | 95% | 40 / 52 / 63 ms | 12.9 / 13.3 / 14.0 ms | 11.7 / 14.0 / 36 ms | 3.31 / 4.57 / 4.96 s |
-|  | 08 | 99% | 14.6 / 19.3 / 37 ms | 3.9 / 4.2 / 5.9 ms | 3.7 / 4.6 / 7.4 ms | 1.04 / 1.39 / 1.64 s |
-| `mixed-serve-over` (3.3/s) | 07 | 94% | 39 / 50 / 62 ms | 12.8 / 13.8 / 14.2 ms | 11.6 / 14.0 / 37 ms | 3.29 / 4.57 / 5.03 s |
-|  | 08 | 98% | 14.3 / 19.7 / 27 ms | 4.0 / 4.3 / 4.5 ms | 3.9 / 4.6 / 5.9 ms | 1.06 / 1.43 / 1.59 s |
-| `long-serve` (0.22/s) | 07 | 100% | 44 / 157 / 223 ms | 12.0 / 12.9 / 13.4 ms | 11.5 / 13.9 / 15.0 ms | 1.60 / 1.74 / 1.80 s |
-|  | 08 | 100% | 25 / 119 / 212 ms | 4.2 / 4.6 / 4.8 ms | 3.9 / 5.4 / 6.6 ms | 0.57 / 0.63 / 0.73 s |
-| `long-serve-over` (0.45/s) | 07 | 99% | 44 / 51 / 72 ms | 12.2 / 13.4 / 14.0 ms | 11.6 / 14.0 / 15.2 ms | 1.60 / 1.74 / 1.83 s |
-|  | 08 | 100% | 18.5 / 25 / 102 ms | 3.8 / 4.2 / 4.3 ms | 3.6 / 4.5 / 5.8 ms | 0.50 / 0.55 / 0.64 s |
-| `longctx-serve` (1.5/s) | 07 | 98% | 134 / 141 / 245 ms | 13.8 / 16.0 / 19.0 ms | 11.4 / 13.7 / 127 ms | 1.93 / 2.17 / 2.55 s |
-|  | 08 | 99% | 80 / 89 / 143 ms | 4.5 / 5.0 / 5.4 ms | 4.4 / 4.7 / 13.6 ms | 0.65 / 0.73 / 0.77 s |
-| `longctx-serve-over` (2.4/s) | 07 | 97% | 137 / 177 / 255 ms | 16.2 / 19.4 / 23 ms | 12.1 / 14.0 / 132 ms | 2.19 / 2.63 / 3.02 s |
-|  | 08 | 98% | 87 / 112 / 162 ms | 5.1 / 6.1 / 7.0 ms | 4.6 / 5.8 / 15.0 ms | 0.74 / 0.88 / 1.00 s |
-| `skew-serve` (3/s) | 07 | 96% | 58 / 83 / 126 ms | 13.3 / 15.0 / 17.3 ms | 11.5 / 14.0 / 58 ms | 1.73 / 2.91 / 3.40 s |
-|  | 08 | 99% | 24 / 39 / 47 ms | 3.8 / 4.2 / 4.5 ms | 3.7 / 4.4 / 8.9 ms | 0.49 / 0.84 / 0.96 s |
-| `skew-serve-over` (5.5/s) | 07 | 93% | 60 / 87 / 146 ms | 14.9 / 17.3 / 19.7 ms | 11.7 / 14.6 / 76 ms | 1.90 / 3.21 / 3.73 s |
-|  | 08 | 98% | 25 / 40 / 54 ms | 4.0 / 4.5 / 5.1 ms | 3.8 / 4.6 / 10.1 ms | 0.53 / 0.91 / 1.03 s |
-| `squeeze-serve` (0.5/s, 0.5 GiB cache) | 07 | 99% | 38 / 48 / 56 ms | 11.7 / 12.5 / 13.0 ms | 11.2 / 13.6 / 14.9 ms | 3.14 / 4.09 / 4.42 s |
-|  | 08 | 100% | 12.8 / 17.3 / 48 ms | 3.8 / 4.0 / 4.1 ms | 3.6 / 4.3 / 5.4 ms | 0.98 / 1.31 / 1.44 s |
-| `prefix-serve` (4/s) | 07 | 98% | 33 / 38 / 43 ms | 12.9 / 13.9 / 14.8 ms | 11.7 / 14.2 / 27 ms | 1.64 / 2.35 / 2.61 s |
-|  | 08 | 99% | 10.5 / 13.0 / 15.3 ms | 3.8 / 4.1 / 4.3 ms | 3.7 / 4.4 / 5.3 ms | 0.49 / 0.69 / 0.76 s |
-| `prefix-serve-over` (12/s) | 07 | 92% | 33 / 40 / 44 ms | 14.6 / 16.5 / 17.3 ms | 12.6 / 24 / 38 ms | 1.87 / 2.69 / 3.15 s |
-|  | 08 | 98% | 11.2 / 13.8 / 16.7 ms | 4.1 / 4.5 / 4.9 ms | 4.0 / 4.9 / 6.5 ms | 0.53 / 0.76 / 0.84 s |
-| `prefix-cold-serve` (4/s, cold) | 07 | 98% | 32 / 38 / 43 ms | 12.8 / 13.8 / 14.4 ms | 11.6 / 14.3 / 28 ms | 1.64 / 2.33 / 2.54 s |
-|  | 08 | 99% | 10.7 / 13.7 / 22 ms | 4.0 / 4.7 / 5.5 ms | 3.9 / 4.9 / 6.6 ms | 0.52 / 0.74 / 0.87 s |
-| `prefix3k-serve` (2/s, 3,072-token prefix) | 07 | 98% | 32 / 39 / 43 ms | 12.5 / 13.6 / 14.3 ms | 11.7 / 14.2 / 24 ms | 1.61 / 2.34 / 2.55 s |
-|  | 08 | 99% | 13.7 / 17.1 / 19.3 ms | 4.5 / 4.7 / 5.2 ms | 4.5 / 4.8 / 6.9 ms | 0.59 / 0.83 / 0.90 s |
+| `long-serve` | token-tram | 100% | 24 / 181 / 248 ms | 4.4 / 4.7 / 5.0 ms | 4.2 / 5.5 / 8.8 ms | 0.60 / 0.75 / 0.84 s |
+|  | vLLM | 100% | 39 / 166 / 228 ms | 10.3 / 11.1 / 11.5 ms | 10.0 / 12.4 / 16.9 ms | 1.36 / 1.50 / 1.61 s |
+|  | SGLang | 100% | 40 / 54 / 165 ms | 10.0 / 11.1 / 11.5 ms | 9.7 / 12.1 / 16.6 ms | 1.31 / 1.45 / 1.56 s |
+| `long-serve-over` | token-tram | 100% | 23 / 34 / 151 ms | 4.4 / 4.7 / 5.0 ms | 4.1 / 5.6 / 9.3 ms | 0.58 / 0.63 / 0.71 s |
+|  | vLLM | 100% | 38 / 57 / 156 ms | 10.4 / 11.0 / 11.8 ms | 10.2 / 12.5 / 16.4 ms | 1.37 / 1.46 / 1.56 s |
+|  | SGLang | 100% | 42 / 53 / 60 ms | 10.7 / 12.1 / 15.7 ms | 10.4 / 13.7 / 22 ms | 1.39 / 1.59 / 2.05 s |
+| `longctx-serve` | token-tram | 99% | 96 / 107 / 165 ms | 5.3 / 6.0 / 6.5 ms | 4.8 / 6.3 / 15.6 ms | 0.77 / 0.84 / 0.93 s |
+|  | vLLM | 98% | 109 / 116 / 186 ms | 10.9 / 11.4 / 11.9 ms | 10.4 / 13.1 / 17.1 ms | 1.49 / 1.56 / 1.62 s |
+|  | SGLang | 98% | 100 / 126 / 201 ms | 12.2 / 14.2 / 15.1 ms | 10.8 / 13.8 / 82 ms | 1.65 / 1.91 / 2.03 s |
+| `longctx-serve-over` | token-tram | 99% | 99 / 108 / 181 ms | 5.6 / 6.5 / 7.3 ms | 5.0 / 7.1 / 16.5 ms | 0.81 / 0.93 / 1.03 s |
+|  | vLLM | 97% | 110 / 122 / 191 ms | 11.1 / 11.6 / 11.9 ms | 10.5 / 13.8 / 17.5 ms | 1.52 / 1.59 / 1.64 s |
+|  | SGLang | 97% | 91 / 98 / 155 ms | 11.5 / 12.9 / 13.8 ms | 9.7 / 11.2 / 81 ms | 1.56 / 1.73 / 1.85 s |
+| `mixed-serve` | token-tram | 99% | 20 / 27 / 33 ms | 4.6 / 4.9 / 5.1 ms | 4.4 / 6.1 / 9.4 ms | 1.19 / 1.64 / 1.82 s |
+|  | vLLM | 96% | 38 / 49 / 62 ms | 10.8 / 11.2 / 11.5 ms | 10.4 / 12.8 / 16.9 ms | 2.79 / 3.85 / 4.15 s |
+|  | SGLang | 96% | 38 / 51 / 67 ms | 11.1 / 12.1 / 13.6 ms | 10.3 / 13.7 / 31 ms | 2.89 / 3.99 / 4.36 s |
+| `mixed-serve-over` | token-tram | 98% | 19.8 / 25 / 29 ms | 4.6 / 4.9 / 5.0 ms | 4.4 / 6.0 / 8.9 ms | 1.20 / 1.62 / 1.83 s |
+|  | vLLM | 95% | 38 / 47 / 54 ms | 10.7 / 10.8 / 11.0 ms | 10.3 / 12.5 / 17.8 ms | 2.76 / 3.78 / 4.08 s |
+|  | SGLang | 95% | 38 / 49 / 62 ms | 10.8 / 11.8 / 12.3 ms | 10.0 / 12.6 / 32 ms | 2.81 / 3.79 / 4.38 s |
+| `prefix-cold-serve` | token-tram | 99% | 15.1 / 19.4 / 25 ms | 4.4 / 4.7 / 5.0 ms | 4.1 / 5.7 / 8.9 ms | 0.56 / 0.80 / 0.88 s |
+|  | vLLM | 98% | 34 / 41 / 50 ms | 11.0 / 11.8 / 12.3 ms | 10.7 / 13.3 / 18.2 ms | 1.42 / 2.01 / 2.22 s |
+|  | SGLang | 98% | 32 / 39 / 44 ms | 10.7 / 11.4 / 12.5 ms | 10.0 / 12.6 / 24 ms | 1.36 / 1.97 / 2.16 s |
+| `prefix-serve` | token-tram | 99% | 14.8 / 18.9 / 24 ms | 4.5 / 4.8 / 4.9 ms | 4.2 / 5.7 / 8.8 ms | 0.58 / 0.82 / 0.89 s |
+|  | vLLM | 98% | 32 / 39 / 45 ms | 10.5 / 11.1 / 11.4 ms | 10.2 / 12.5 / 16.1 ms | 1.34 / 1.92 / 2.08 s |
+|  | SGLang | 98% | 31 / 37 / 45 ms | 10.7 / 11.3 / 11.9 ms | 10.0 / 12.6 / 22 ms | 1.36 / 1.96 / 2.14 s |
+| `prefix-serve-over` | token-tram | 97% | 15.5 / 19.9 / 26 ms | 4.6 / 4.9 / 5.0 ms | 4.4 / 5.9 / 8.8 ms | 0.58 / 0.85 / 0.93 s |
+|  | vLLM | 93% | 34 / 41 / 46 ms | 11.1 / 11.6 / 11.9 ms | 10.9 / 13.3 / 18.0 ms | 1.41 / 2.03 / 2.18 s |
+|  | SGLang | 93% | 35 / 43 / 48 ms | 13.2 / 14.6 / 15.0 ms | 11.5 / 22 / 33 ms | 1.65 / 2.43 / 2.72 s |
+| `prefix3k-serve` | token-tram | 99% | 17.7 / 22 / 27 ms | 5.0 / 5.2 / 5.2 ms | 4.9 / 5.6 / 9.7 ms | 0.66 / 0.92 / 0.99 s |
+|  | vLLM | 99% | 33 / 41 / 47 ms | 10.8 / 11.5 / 11.8 ms | 10.6 / 12.9 / 17.4 ms | 1.39 / 2.00 / 2.18 s |
+|  | SGLang | 99% | 31 / 38 / 44 ms | 10.6 / 11.3 / 11.9 ms | 10.1 / 12.3 / 21 ms | 1.36 / 1.97 / 2.13 s |
+| `shared-serve-light` | token-tram | 100% | 12.6 / 18.4 / 107 ms | 4.4 / 4.7 / 5.1 ms | 4.1 / 5.7 / 8.4 ms | 0.58 / 0.81 / 0.89 s |
+|  | vLLM | 100% | 27 / 37 / 188 ms | 10.3 / 11.2 / 11.5 ms | 10.0 / 12.4 / 16.8 ms | 1.34 / 1.91 / 2.11 s |
+|  | SGLang | 100% | 30 / 35 / 45 ms | 10.1 / 11.0 / 12.6 ms | 9.8 / 12.2 / 17.8 ms | 1.38 / 1.87 / 2.09 s |
+| `shared-serve-main` | token-tram | 99% | 14.6 / 19.6 / 31 ms | 4.3 / 4.6 / 4.8 ms | 4.0 / 5.8 / 9.0 ms | 0.58 / 0.78 / 0.86 s |
+|  | vLLM | 97% | 32 / 40 / 50 ms | 10.6 / 11.3 / 12.0 ms | 10.2 / 12.7 / 17.5 ms | 1.40 / 1.92 / 2.11 s |
+|  | SGLang | 97% | 31 / 37 / 59 ms | 10.7 / 12.1 / 13.8 ms | 10.2 / 13.2 / 23 ms | 1.43 / 1.98 / 2.23 s |
+| `shared-serve-stress` | token-tram | 99% | 15.3 / 19.4 / 26 ms | 4.6 / 4.9 / 5.4 ms | 4.4 / 6.1 / 9.2 ms | 0.60 / 0.83 / 0.93 s |
+|  | vLLM | 97% | 33 / 40 / 53 ms | 10.9 / 11.6 / 12.1 ms | 10.6 / 13.3 / 18.4 ms | 1.40 / 1.97 / 2.19 s |
+|  | SGLang | 97% | 34 / 42 / 54 ms | 12.3 / 13.3 / 14.1 ms | 11.2 / 16.2 / 31 ms | 1.55 / 2.20 / 2.53 s |
+| `skew-serve` | token-tram | 98% | 30 / 48 / 58 ms | 4.6 / 5.0 / 5.2 ms | 4.3 / 6.1 / 11.6 ms | 0.60 / 1.01 / 1.16 s |
+|  | vLLM | 97% | 50 / 65 / 74 ms | 10.6 / 11.2 / 11.8 ms | 10.2 / 12.6 / 17.2 ms | 1.36 / 2.28 / 2.58 s |
+|  | SGLang | 97% | 53 / 71 / 84 ms | 11.7 / 13.0 / 15.5 ms | 10.4 / 13.5 / 50 ms | 1.51 / 2.49 / 2.96 s |
+| `skew-serve-over` | token-tram | 97% | 33 / 53 / 66 ms | 4.8 / 5.3 / 5.9 ms | 4.4 / 6.5 / 12.1 ms | 0.62 / 1.07 / 1.24 s |
+|  | vLLM | 93% | 51 / 70 / 97 ms | 11.1 / 11.9 / 12.3 ms | 10.8 / 13.4 / 17.3 ms | 1.39 / 2.42 / 2.71 s |
+|  | SGLang | 93% | 57 / 81 / 115 ms | 13.8 / 17.4 / 19.5 ms | 11.7 / 17.0 / 67 ms | 1.75 / 3.10 / 3.79 s |
+| `squeeze-serve` | token-tram | 100% | 17.5 / 23 / 117 ms | 4.3 / 4.6 / 4.7 ms | 4.0 / 5.6 / 9.2 ms | 1.13 / 1.51 / 1.66 s |
+|  | vLLM | 99% | 31 / 41 / 64 ms | 9.2 / 10.4 / 11.1 ms | 8.9 / 11.1 / 15.0 ms | 2.43 / 3.20 / 3.58 s |
+|  | SGLang | 99% | 36 / 46 / 58 ms | 10.0 / 10.8 / 11.4 ms | 9.7 / 12.0 / 16.8 ms | 2.59 / 3.55 / 3.87 s |
 
 </details>
 
 <details>
-<summary>Fixed batch and cold start</summary>
+<summary>One request at a time, by prompt length</summary>
 
-| Measure (p50) | Stage 07 | Stage 08 |
+A batch of 8 for the decode step is in `latency`; here one request runs alone.
+
+| Prompt tokens | First token: token-tram / vLLM / SGLang | Later token: token-tram / vLLM / SGLang |
 |---|---|---|
-| `latency` prefill, until all 8 have a first token | 38 ms | 23 ms |
-| `latency` decode step (batch of 8) | 11.6 ms | 4.0 ms |
-| `latency` whole batch | 0.79 s | 0.28 s |
-| Cold start to ready | 1.9 s | 3.4 s |
-| First request TTFT | 877 ms | 56 ms |
-
-</details>
-
-<details>
-<summary>Roofline and reading</summary>
-
-A step of one request, against the ceilings measured on the same GPU (memory limits it at every length):
-
-| Length | Step, 07 → 08 | GPU busy, 07 → 08 | Of ceiling, 07 → 08 |
-|---|---|---|---|
-| 128 | 14.7 → 3.8 ms | 3.5 → 2.1 ms | 11 → 43% |
-| 512 | 17.8 → 4.6 ms | 3.9 → 2.4 ms | 9 → 36% |
-| 1,024 | 17.8 → 4.5 ms | 4.2 → 2.6 ms | 10 → 39% |
-| 2,048 | 16.9 → 4.3 ms | 4.8 → 3.2 ms | 11 → 45% |
-| 4,096 | 18.4 → 5.2 ms | 6.0 → 4.5 ms | 12 → 43% |
-
-![roofline](docs/results/roofline-c3f71be127df.png)
-
-![decode step by length](docs/results/decode-step-by-length.png)
-
-The work and the bytes per step are unchanged. The step is shorter because less time goes to launching it, and the GPU is idle for less of it.
+| 128 | 9.5 / 22 / 26 ms | 3.9 / 8.9 / 9.6 ms |
+| 512 | 9.2 / 21 / 27 ms | 3.7 / 8.8 / 9.5 ms |
+| 1,024 | 17.8 / 34 / 38 ms | 3.9 / 9.0 / 9.6 ms |
+| 2,048 | 39 / 48 / 62 ms | 3.6 / 9.1 / 9.6 ms |
+| 4,096 | 98 / 102 / 125 ms | 4.6 / 9.3 / 9.5 ms |
 
 </details>
 
@@ -212,14 +202,25 @@ The work and the bytes per step are unchanged. The step is shorter because less 
 ```bash
 poetry install
 hf download Qwen/Qwen3-0.6B --local-dir weights/Qwen3-0.6B
-poetry run pytest tests/                                          # correctness
-./run_shared.sh stage-08-fused-kernels                            # all loads, then results/RESULTS.md and charts
-./run_shared.sh stage-08-prefill-first --schedule prefill-first   # the same with separate steps
+poetry run pytest tests/                              # correctness, the server included
+poetry run python -m impl.server --port 8000          # the server
 ```
 
-The kernels are written in Triton, which needs a C compiler the first time they run. Without a system one, `conda install gcc_linux-64` and set `CC=x86_64-conda-linux-gnu-gcc`. On a machine without a GPU the engine uses the plain PyTorch path.
+```bash
+curl http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"prompt": "The capital of France is", "max_tokens": 16, "temperature": 0}'
+```
 
-`tests/test_golden.py` compares the engine with Hugging Face run on the same machine, under every schedule, with overlap on and off. Where bfloat16 breaks a near-tie the other way, a different token is accepted. A benchmark run in which any request produces the wrong number of tokens, or leaves a page held, is rejected. Results go to `results/<label>/`; the report only compares runs of the same workload.
+```bash
+./run_serving.sh token-tram tram                                                  # every load over HTTP
+VLLM_PYTHON=/path/to/vllm-env/bin/python ./run_serving.sh vllm vllm               # vLLM 0.35.0 in its own environment
+SGLANG_PYTHON=/path/to/sglang-env/bin/python ./run_serving.sh sglang sglang       # SGLang 1.0.0 in its own environment
+./run_shared.sh stage-09-direct                                                   # the engine called directly
+```
+
+The server takes `prompt` as text or token ids, `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stream`, `ignore_eos` and `return_token_ids`. It refuses `n` other than 1, `logprobs`, `stop`, `echo` and `suffix`, and has no chat endpoint.
+
+The kernels are written in Triton, which needs a C compiler the first time they run. Without a system one, `conda install gcc_linux-64` and set `CC=x86_64-conda-linux-gnu-gcc`. On a machine without a GPU the engine uses the plain PyTorch path.
 
 ---
 
@@ -228,7 +229,7 @@ The kernels are written in Triton, which needs a C compiler the first time they 
 <details>
 <summary>Loads</summary>
 
-Prompts are seeded random token ids, decoding is greedy, and every request generates a fixed number of tokens (end-of-sequence is ignored). The engine is called directly, without HTTP.
+Prompts are seeded random token ids, decoding is greedy, and every request generates a fixed number of tokens (end-of-sequence is ignored). `run_shared.sh` calls the engine directly; `run_serving.sh` sends the same loads over HTTP, starting a new server for each.
 
 | Load | Arrivals | Requests | Tokens in / out | Measured runs | Question it answers |
 |---|---|---|---|---|---|
@@ -286,7 +287,7 @@ Latencies are summarized as p50, p90 and p99; p99 is left empty below 100 sample
 ## Layout
 
 ```
-impl/       engine.py, kernels.py, kv_cache.py, radix_cache.py, layers.py, models/, sampling.py, config.py, loader.py
+impl/       server.py, worker.py, tokenizer.py, engine.py, kernels.py, kv_cache.py, radix_cache.py, layers.py, models/, sampling.py, config.py, loader.py
 bench/      the benchmark harness
 reference/  the test prompts and Hugging Face's answers to them
 tests/

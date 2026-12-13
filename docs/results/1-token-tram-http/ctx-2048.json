@@ -1,0 +1,69 @@
+{
+  "label": "1-token-tram-http",
+  "name": "ctx-2048",
+  "mode": "latency",
+  "workload": "a43f70f75dfc",
+  "summary": {
+    "prefill_ms": {
+      "n": 5,
+      "mean": 38.79284120048396,
+      "p50": 38.533151004230604,
+      "p90": 39.49413799273316,
+      "p99": null
+    },
+    "decode_step_ms": {
+      "n": 315,
+      "mean": 3.644728187299777,
+      "p50": 3.6220820038579404,
+      "p90": 4.054402795736679,
+      "p99": 5.651929999585267
+    },
+    "batch_ms": {
+      "n": 5,
+      "mean": 268.4321723994799,
+      "p50": 267.9462839878397,
+      "p90": 272.70122099725995,
+      "p99": null
+    }
+  },
+  "engine": {
+    "prefix_hit_rate": 0.0,
+    "preemptions": 0,
+    "leaked_pages": 0
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 13127 MiB, 44.10, 2535 MHz, 66.10 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 13131 MiB, 51.20, 2925 MHz, 187.29 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-13T08:29:45+00:00",
+    "commit": "09b3d46",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39"
+  },
+  "config": {
+    "mode": "latency",
+    "out": "results",
+    "label": "1-token-tram-http",
+    "name": "ctx-2048",
+    "seed": 0,
+    "batch_size": 1,
+    "input_len": 2048,
+    "output_len": 64,
+    "iterations": 5,
+    "num_warmups": 1,
+    "backend": "http",
+    "url": "http://127.0.0.1:8765",
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 1,
+    "kv_gib": 8.0,
+    "page_size": 16,
+    "no_overlap": false,
+    "no_prefix_cache": false,
+    "max_seq_len": 16384,
+    "prefill_budget": 512,
+    "schedule": "mixed"
+  }
+}

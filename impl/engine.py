@@ -72,6 +72,7 @@ class Event:
     token: int = -1
     reason: str = ""  # of a finish: stop | length | cancelled | error
     error: str = ""
+    cached: int = 0  # of a finish on stop or length: prompt tokens found in the prefix cache
 
 
 SCHEDULES = ("prefill-first", "alternate", "mixed")
@@ -89,6 +90,7 @@ class _Running:
     shared: int = 0  # the first `shared` of those pages belong to the prefix tree, not to this request
     node: Node | None = None  # where they end in the tree: locked while the request runs
     counted: bool = False  # its prompt is in the prefix hit statistics
+    hit: int = 0  # how much of its prompt was cached when it was first admitted
     cached: int = 0  # tokens whose keys and values are in the cache
     preempted: bool = False  # sent back to the queue during this step
     done: bool = False  # finished: its pages are freed before the step returns
@@ -298,6 +300,7 @@ class Engine:
             self._running.append(job)
             if not job.counted:
                 job.counted = True
+                job.hit = job.cached
                 self._hit_tokens += job.cached
                 self._prompt_tokens += len(job.request.input_ids)
             plan.append((job, take))
@@ -423,4 +426,16 @@ class Engine:
                 reason = "length"
             if reason:
                 job.done = job.closed = True
-                self._outbox.append(Event("finish", request.uid, reason=reason))
+                self._outbox.append(Event("finish", request.uid, reason=reason, cached=job.hit))
+
+
+def engine_for_memory(model: nn.Module, device: str, *, max_batch: int, kv_gib: float, page_size: int,
+                      max_seq_len: int, prefill_budget: int, schedule: str, prefix_cache: bool,
+                      overlap: bool) -> Engine:
+    """An engine whose KV cache takes `kv_gib` of GPU memory, cut into pages."""
+    config = model.config
+    # what one token costs: K and V, for every layer and KV head
+    per_token = 2 * config.num_layers * config.num_kv_heads * config.head_dim * next(model.parameters()).element_size()
+    num_pages = int(kv_gib * 2**30) // (per_token * page_size)
+    return Engine(model, device, config.eos_token_ids, max_batch, min(max_seq_len, (num_pages - 1) * page_size),
+                  prefill_budget, schedule, num_pages, page_size, prefix_cache=prefix_cache, overlap=overlap)
