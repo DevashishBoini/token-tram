@@ -4,8 +4,8 @@
   "mode": "roofline",
   "workload": "c3f71be127df",
   "summary": {
-    "peak_gflops": 96301.16589212978,
-    "bandwidth_gb_s": 722.9997994132325,
+    "peak_gflops": 94779.5207409964,
+    "bandwidth_gb_s": 754.4295288276248,
     "points": [
       {
         "batch": 1,
@@ -14,11 +14,11 @@
         "gb": 1.208025088,
         "intensity": 1.013291379590951,
         "limit": "memory",
-        "floor_ms": 1.6708512076772375,
-        "step_ms": 12.93686612507372,
-        "busy_ms": 3.4767885625003383,
-        "of_ceiling_percent": 12.915424736744086,
-        "achieved_gflops": 94.61962396190636
+        "floor_ms": 1.6012431139555972,
+        "step_ms": 14.71929106173775,
+        "busy_ms": 3.5009224999998394,
+        "of_ceiling_percent": 10.878534212275815,
+        "achieved_gflops": 83.16170954604968
       },
       {
         "batch": 1,
@@ -27,11 +27,11 @@
         "gb": 1.25206528,
         "intensity": 1.0479979063072493,
         "limit": "memory",
-        "floor_ms": 1.7317643532074878,
-        "step_ms": 16.619191437484915,
-        "busy_ms": 3.737646437499971,
-        "of_ceiling_percent": 10.42026839706208,
-        "achieved_gflops": 78.95461081460276
+        "floor_ms": 1.6596186020789716,
+        "step_ms": 17.81082362504094,
+        "busy_ms": 3.875504874999845,
+        "of_ceiling_percent": 9.318034005713518,
+        "achieved_gflops": 73.67215686506378
       },
       {
         "batch": 1,
@@ -40,11 +40,11 @@
         "gb": 1.310785536,
         "intensity": 1.0906454677266137,
         "limit": "memory",
-        "floor_ms": 1.8129818805811548,
-        "step_ms": 18.06977212493166,
-        "busy_ms": 4.040790125000056,
-        "of_ceiling_percent": 10.033230458283997,
-        "achieved_gflops": 79.11567971726188
+        "floor_ms": 1.7374525862434709,
+        "step_ms": 17.795936687434732,
+        "busy_ms": 4.19279306249976,
+        "of_ceiling_percent": 9.76319828936143,
+        "achieved_gflops": 80.3330742915829
       },
       {
         "batch": 1,
@@ -53,11 +53,11 @@
         "gb": 1.428226048,
         "intensity": 1.16542008901941,
         "limit": "memory",
-        "floor_ms": 1.975416935328489,
-        "step_ms": 17.109905875031473,
-        "busy_ms": 4.6773511250001425,
-        "of_ceiling_percent": 11.545457641653188,
-        "achieved_gflops": 97.2818518206453
+        "floor_ms": 1.8931205545724694,
+        "step_ms": 16.909530750126578,
+        "busy_ms": 4.75203912500012,
+        "of_ceiling_percent": 11.19558302679865,
+        "achieved_gflops": 98.43462557277293
       },
       {
         "batch": 1,
@@ -66,11 +66,11 @@
         "gb": 1.663107072,
         "intensity": 1.2832880167080427,
         "limit": "memory",
-        "floor_ms": 2.300287044823157,
-        "step_ms": 16.145303500024966,
-        "busy_ms": 5.797885625000157,
-        "of_ceiling_percent": 14.247406651845226,
-        "achieved_gflops": 132.1898579358821
+        "floor_ms": 2.2044564912304665,
+        "step_ms": 18.448509250447387,
+        "busy_ms": 5.980289500000007,
+        "of_ceiling_percent": 11.949239156963358,
+        "achieved_gflops": 115.68660356382148
       }
     ]
   },
@@ -81,12 +81,12 @@
     "prefix_hit_rate": 0.0
   },
   "gpu": {
-    "before": "NVIDIA GeForce RTX 5070 Ti, 2656 MiB, 42.70, 2730 MHz, 112.03 W",
-    "after": "NVIDIA GeForce RTX 5070 Ti, 12197 MiB, 39.00, 225 MHz, 51.33 W"
+    "before": "NVIDIA GeForce RTX 5070 Ti, 2363 MiB, 50.40, 2880 MHz, 108.24 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 11892 MiB, 40.70, 1312 MHz, 59.43 W"
   },
   "environment": {
-    "timestamp": "2026-12-10T19:27:08+00:00",
-    "commit": "6a70068",
+    "timestamp": "2026-12-13T03:21:15+00:00",
+    "commit": "85154bf",
     "dirty": false,
     "python": "3.12.16",
     "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
@@ -111,6 +111,7 @@
     "skip": 4,
     "measure": 16,
     "windows": 3,
+    "backend": "tram",
     "model": "weights/Qwen3-0.6B",
     "device": null,
     "max_batch": 1,

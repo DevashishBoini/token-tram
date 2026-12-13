@@ -39,8 +39,9 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--no-prefix-cache", action="store_true", help="do not reuse the pages of earlier prompts")
     group.add_argument("--max-seq-len", type=int, default=16384, help="longest prompt plus output accepted")
     group.add_argument("--prefill-budget", type=int, default=512, help="prompt tokens prefilled per step")
-    group.add_argument("--schedule", choices=("prefill-first", "alternate"), default="prefill-first",
-                       help="after a prefill step: prefill again (prefill-first) or decode (alternate)")
+    group.add_argument("--schedule", choices=("prefill-first", "alternate", "mixed"), default="mixed",
+                       help="mixed: decode tokens and prompt pieces in one step; prefill-first, alternate: "
+                            "separate steps")
 
 
 class TokenTram:

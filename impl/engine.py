@@ -1,4 +1,8 @@
-"""Stage 07, overlap: a step is launched before the tokens of the step before it have been read. The tokens
+"""Stage 08, fused kernels: each of the model's small operations is one GPU kernel (impl/kernels.py), the
+pieces of a step lie one after another with no padding, and the default schedule puts decode tokens and
+prompt pieces in the same step. The kernels are compiled when the engine starts, not on the first request.
+
+Overlap (stage 07): a step is launched before the tokens of the step before it have been read. The tokens
 stay on the GPU, so the next step takes them as input there, and the CPU reads them, reports them and
 prepares what follows while the GPU is already working. A token therefore reaches the caller one step later
 than without overlap, and the steps follow each other faster. A request that ends on its length is known
@@ -22,13 +26,14 @@ A request is admitted only if, after taking the pages its first piece needs, the
 page for each running request: they grow by a page every `page_size` tokens, and a pool with none left
 would send the newest of them back to be prefilled again.
 
-A step is either a prefill step or a decode step, never both (as in stage 04):
+The first two schedules make each step either a prefill step or a decode step, never both (stage 04):
   prefill step  takes up to `prefill_budget` prompt tokens: first the unfinished prompts, in the order
                 they were admitted, then waiting requests while there is room. A prompt longer than
                 what is left of the budget gets a piece now and the rest in later steps.
   decode step   one token for each request whose prompt is complete.
-Which comes next is the schedule: `prefill-first` (a prefill step whenever there is prefill work) or
-`alternate` (after a prefill step, a decode step if any request can decode).
+Which comes next is the schedule: `prefill-first` (a prefill step whenever there is prefill work),
+`alternate` (after a prefill step, a decode step if any request can decode). The third, `mixed`, has no
+separate steps: every request that can decode does, and prompt pieces fill what is left of the budget.
 
 A caller adds requests, calls step() until nothing is left, and handles the events each step
 returns. This interface stays the same at every later stage.
@@ -69,7 +74,7 @@ class Event:
     error: str = ""
 
 
-SCHEDULES = ("prefill-first", "alternate")
+SCHEDULES = ("prefill-first", "alternate", "mixed")
 
 
 @dataclass
@@ -146,6 +151,17 @@ class Engine:
         self._waiting: deque[_Running] = deque()
         self._running: list[_Running] = []  # in the order they were admitted
         self._outbox: list[Event] = []
+        if torch.device(device).type == "cuda":
+            self._warm_up()
+
+    @torch.inference_mode()
+    def _warm_up(self) -> None:
+        """Run a prompt piece and a decode token once, so the kernels are compiled before the first request."""
+        pages = self.cache.take(2)
+        for cached, count in [(0, 2), (2, 1)]:
+            view = Paged(self.cache, [pages], [cached], [count], self.device)
+            self.model(to_device([0] * count, self.device), cache=view, last=to_device([count - 1], self.device))
+        self.cache.give(pages)
 
     def add_request(self, request: Request) -> None:
         """Queue a request. One that cannot be taken is reported by the next step()."""
@@ -176,10 +192,13 @@ class Engine:
         the step before (without overlap: of this one)."""
         decoding = [job for job in self._running if job.decoding]
         plan = []
-        if not (self.schedule == "alternate" and self._prefilled_last and decoding):
-            plan = self._plan_prefill()
-        prefill = bool(plan)
-        if not prefill:
+        if self.schedule == "mixed":
+            plan = [(job, 1) for job in decoding]
+            plan += self._plan_prefill(self.prefill_budget - len(plan))
+        elif not (self.schedule == "alternate" and self._prefilled_last and decoding):
+            plan = self._plan_prefill(self.prefill_budget)
+        prefill = bool(plan) and self.schedule != "mixed"
+        if not plan:
             plan = [(job, 1) for job in decoding]
         plan = self._reserve(plan)
         launched = None
@@ -251,11 +270,11 @@ class Engine:
             raise ValueError("temperature and top_k must be >= 0, and top_p in (0, 1]")
         return torch.Generator(device=self.device).manual_seed(request.seed)
 
-    def _plan_prefill(self) -> list[tuple[_Running, int]]:
+    def _plan_prefill(self, left: int) -> list[tuple[_Running, int]]:
         """Spend the token budget: on unfinished prompts first, then on waiting requests that fit.
         A piece is cut to the pages that are free, and never takes pages from a running request:
         a prompt that does not fit waits for requests to finish."""
-        left, promised, plan = self.prefill_budget, 0, []  # promised: pages this plan will take
+        promised, plan = 0, []  # promised: pages this plan will take
         size = self.page_size
         for job in self._running:
             if job.decoding or left <= 0:
@@ -338,20 +357,21 @@ class Engine:
         self.preemptions += 1
 
     def _forward(self, plan: list[tuple[_Running, int]]) -> _Flight | None:
-        """Launch one forward pass over the planned pieces, padded to one width. A request that is now
+        """Launch one forward pass over the planned pieces, one after another. A request that is now
         fed everything it has gets its next token."""
-        width = max(count for _, count in plan)
-        ids = to_device([job.tokens[job.cached:job.cached + count] + [0] * (width - count)
-                         for job, count in plan], self.device)
-        waiting = [(row, len(job.tokens) - 1 - job.cached, job.slot)  # inputs the CPU has not seen yet
-                   for row, (job, count) in enumerate(plan)
-                   if len(job.tokens) > job.known and job.cached + count == len(job.tokens)]
+        ids, waiting, ends = [], [], []  # ends: where each row's last token is
+        for job, count in plan:
+            ids.extend(job.tokens[job.cached:job.cached + count])
+            ends.append(len(ids) - 1)
+            if len(job.tokens) > job.known and job.cached + count == len(job.tokens):
+                waiting.append((ends[-1], job.slot))  # an input the CPU has not seen yet
+        ids = to_device(ids, self.device)
         if waiting:
-            rows, columns, slots = (to_device(list(x), self.device) for x in zip(*waiting))
-            ids[rows, columns] = self._flight.on_device[slots]  # copied on the GPU, from the step before
+            at, slots = (to_device(list(x), self.device) for x in zip(*waiting))
+            ids[at] = self._flight.on_device[slots]  # copied on the GPU, from the step before
         view = Paged(self.cache, [job.pages for job, _ in plan], [job.cached for job, _ in plan],
                      [count for _, count in plan], self.device)
-        last = to_device([count - 1 for _, count in plan], self.device)
+        last = to_device(ends, self.device)
         logits = self.model(ids, cache=view, last=last)[:, 0]
         for job, count in plan:
             job.cached += count

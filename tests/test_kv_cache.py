@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from impl import kernels
 from impl.config import ModelConfig
 from impl.kv_cache import Paged, PagedKVCache
 from impl.models.qwen3 import Qwen3ForCausalLM
@@ -19,24 +20,23 @@ def model():
 
 
 @torch.no_grad()
-def test_a_padded_batch_in_scattered_pages_decodes_like_each_request_alone(model):
+def test_a_batch_in_scattered_pages_decodes_like_each_request_alone(model):
     generator = torch.Generator().manual_seed(2)
-    prompts = [torch.randint(0, CFG.vocab_size, (n,), generator=generator) for n in (3, 7, 5)]
-    cache = model.new_cache(16, 4)
+    prompts = [torch.randint(0, CFG.vocab_size, (n,), generator=generator) for n in (3, 7, 35)]
+    cache = model.new_cache(32, 4)
     pages = [[] for _ in prompts]
     cached = [0, 0, 0]
-    ids = torch.zeros(3, 7, dtype=torch.long)
-    for row, p in enumerate(prompts):
-        ids[row, :len(p)] = p
     counts = [len(p) for p in prompts]
 
     def grant():  # one page at a time to each row in turn, so each row's pages are scattered
-        for row in range(3):
-            while len(pages[row]) * 4 < cached[row] + counts[row]:
-                pages[row].append(cache.take(1)[0])
+        for _ in range(9):
+            for row in range(3):
+                if len(pages[row]) * 4 < cached[row] + counts[row]:
+                    pages[row].append(cache.take(1)[0])
 
     grant()
-    logits = model(ids, cache=Paged(cache, pages, cached, counts, "cpu"), last=torch.tensor(counts) - 1)[:, 0]
+    last = torch.tensor(counts).cumsum(0) - 1
+    logits = model(torch.cat(prompts), cache=Paged(cache, pages, cached, counts, "cpu"), last=last)[:, 0]
     cached = list(counts)
     for step in range(6):
         for row, p in enumerate(prompts):
@@ -45,7 +45,7 @@ def test_a_padded_batch_in_scattered_pages_decodes_like_each_request_alone(model
         prompts = [torch.cat([p, new[row:row + 1]]) for row, p in enumerate(prompts)]
         counts = [1, 1, 1]
         grant()
-        logits = model(new[:, None], cache=Paged(cache, pages, cached, counts, "cpu"))[:, -1]
+        logits = model(new, cache=Paged(cache, pages, cached, counts, "cpu"), last=torch.arange(3))[:, 0]
         cached = [c + 1 for c in cached]
 
 
@@ -57,7 +57,7 @@ def test_a_prompt_prefilled_in_pieces_matches_the_whole_prompt(model):
     cache = model.new_cache(8, 4)
     pages = cache.take(3)
     for start, end in [(0, 4), (4, 9), (9, 11)]:
-        logits = model(prompt[None, start:end], cache=Paged(cache, [pages], [start], [end - start], "cpu"),
+        logits = model(prompt[start:end], cache=Paged(cache, [pages], [start], [end - start], "cpu"),
                        last=torch.tensor([end - start - 1]))[0, 0]
     torch.testing.assert_close(logits, whole, atol=1e-5, rtol=1e-5)
 
@@ -83,21 +83,19 @@ def test_cache_size_counts_only_kv_heads(model):
     assert model.new_cache(3, 10).nbytes() == 2 * CFG.num_layers * CFG.num_kv_heads * 30 * CFG.head_dim * 4
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel needs a GPU")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 @torch.no_grad()
-def test_the_decode_kernel_matches_gather_and_attend_on_a_ragged_batch():
+def test_the_attention_kernel_matches_the_plain_form_on_a_mixed_batch():
     torch.manual_seed(3)
     heads, kv_heads, dim = 16, 8, 128  # as Qwen3-0.6B, which the kernel's tiles are sized for
-    cache = PagedKVCache(1, kv_heads, dim, 40, 16, "cuda", torch.bfloat16)
+    cache = PagedKVCache(1, kv_heads, dim, 80, 16, "cuda", torch.bfloat16)
     for t in cache.k + cache.v:
         t.copy_(torch.randn_like(t))
-    lengths = [1, 17, 33, 100, 255]  # tokens cached before this step's one
-    pages = [cache.take(-(-(n + 1) // 16)) for n in lengths]
-    q = torch.randn(5, heads, 1, dim, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(5, kv_heads, 1, dim, device="cuda", dtype=torch.bfloat16)
-    kernel = Paged(cache, pages, lengths, [1] * 5, "cuda")
-    assert kernel.decode
-    fast = kernel.attend(0, q, k, k)
-    slow = Paged(cache, pages, lengths, [1] * 5, "cuda")
-    slow.decode = False
-    torch.testing.assert_close(fast, slow.attend(0, q, k, k), atol=3e-2, rtol=3e-2)  # sums in another order
+    cached, counts = [0, 17, 33, 100, 255], [40, 1, 16, 1, 17]  # prompt pieces and decode tokens
+    pages = [cache.take(-(-(c + n) // 16)) for c, n in zip(cached, counts)]
+    view = Paged(cache, pages, cached, counts, "cuda")
+    q = torch.randn(sum(counts), heads, dim, device="cuda", dtype=torch.bfloat16)
+    fast = kernels.attend(q, cache.k[0], cache.v[0], view.table, view.blocks, 16)
+    slow = kernels.attend(q.cpu().float(), cache.k[0].cpu().float(), cache.v[0].cpu().float(), view.table.cpu(),
+                          [(blocks.cpu(), most) for blocks, most in view.blocks], 16)
+    torch.testing.assert_close(fast.cpu().float(), slow, atol=3e-2, rtol=3e-2)

@@ -6,23 +6,23 @@
   "summary": {
     "prefill_ms": {
       "n": 5,
-      "mean": 27.7098250000563,
-      "p50": 27.325470000505447,
-      "p90": 28.76421180080797,
+      "mean": 24.118688399903476,
+      "p50": 24.03986100034672,
+      "p90": 24.99143439963518,
       "p99": null
     },
     "decode_step_ms": {
       "n": 315,
-      "mean": 12.928405926983928,
-      "p50": 12.895650999780628,
-      "p90": 14.056926200282762,
-      "p99": 16.146933760101103
+      "mean": 11.561731212702671,
+      "p50": 11.030838000806398,
+      "p90": 13.692851599989808,
+      "p99": 19.77217387895509
     },
     "batch_ms": {
       "n": 5,
-      "mean": 842.2019880003063,
-      "p50": 843.9362989993242,
-      "p90": 845.3885876006098,
+      "mean": 752.5101001996518,
+      "p50": 753.5534229991754,
+      "p90": 794.1459343997849,
       "p99": null
     }
   },
@@ -33,12 +33,12 @@
     "prefix_hit_rate": 0.0
   },
   "gpu": {
-    "before": "NVIDIA GeForce RTX 5070 Ti, 12002 MiB, 40.30, 2520 MHz, 64.28 W",
-    "after": "NVIDIA GeForce RTX 5070 Ti, 12158 MiB, 42.30, 2947 MHz, 108.24 W"
+    "before": "NVIDIA GeForce RTX 5070 Ti, 11114 MiB, 40.70, 2497 MHz, 69.46 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 11270 MiB, 44.70, 2932 MHz, 113.05 W"
   },
   "environment": {
-    "timestamp": "2026-12-10T19:27:18+00:00",
-    "commit": "6a70068",
+    "timestamp": "2026-12-12T10:35:20+00:00",
+    "commit": "85154bf",
     "dirty": false,
     "python": "3.12.16",
     "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
@@ -55,6 +55,7 @@
     "output_len": 64,
     "iterations": 5,
     "num_warmups": 1,
+    "backend": "tram",
     "model": "weights/Qwen3-0.6B",
     "device": null,
     "max_batch": 1,

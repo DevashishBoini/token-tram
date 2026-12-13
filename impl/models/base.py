@@ -20,8 +20,8 @@ class CausalLM(nn.Module):
     def forward(self, input_ids: torch.Tensor, logits_to_keep: int = 0,
                 cache: Paged | None = None, last: torch.Tensor | None = None) -> torch.Tensor:
         """input_ids: (batch, seq) -> logits (batch, kept, vocab). logits_to_keep=0 returns every
-        position, n returns the last n, and `last` (batch,) returns that position of each row. With a
-        cache view, input_ids are only the tokens not yet cached."""
+        position and n returns the last n. With a cache view, input_ids are (tokens,), the tokens not yet
+        cached, row after row, and `last` (rows,) picks the tokens to score: (rows, 1, vocab)."""
         raise NotImplementedError
 
     def new_cache(self, num_pages: int, page_size: int) -> PagedKVCache:

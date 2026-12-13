@@ -127,7 +127,7 @@ def test_abort_finishes_a_request_once(model, uid):
     assert len(tokens(events, other)) == 8
 
 
-@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate", "mixed"])
 @pytest.mark.parametrize("budget", [1, 4, 7, 1000])
 @pytest.mark.parametrize("max_batch", [2, 4])
 def test_pieces_of_a_prompt_give_the_right_tokens_under_both_schedules(model, schedule, budget, max_batch):
@@ -205,7 +205,7 @@ def test_any_page_size_gives_the_right_tokens_and_returns_every_page(model, page
     assert engine.cache.free_count() + engine.tree.cached_pages() == engine.cache.num_pages - 1
 
 
-@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate", "mixed"])
 def test_a_pool_too_small_for_the_batch_preempts_and_still_gives_the_right_tokens(model, schedule):
     requests = varied_requests()
     # room for about two requests at a time, though four are allowed to run
@@ -257,7 +257,7 @@ def shared_prompts(prefix_len=17, count=5, seed=8):
     return [prefix + torch.randint(0, CFG.vocab_size, (3 + i,), generator=generator).tolist() for i in range(count)]
 
 
-@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate", "mixed"])
 @pytest.mark.parametrize("budget", [5, 512])
 def test_requests_sharing_a_prefix_get_the_right_tokens_and_hit_the_cache(model, schedule, budget):
     requests = [Request(f"r{i}", p, 5) for i, p in enumerate(shared_prompts())]
@@ -276,7 +276,7 @@ def test_a_repeated_prompt_computes_only_its_last_page(model):
     engine.add_request(Request("b", prompt, 3))
     fed = []
     real = engine.model.forward
-    engine.model.forward = lambda ids, *args, **kw: (fed.append(ids.shape[1]), real(ids, *args, **kw))[1]
+    engine.model.forward = lambda ids, *args, **kw: (fed.append(len(ids)), real(ids, *args, **kw))[1]
     try:
         events = []
         while engine.has_unfinished():

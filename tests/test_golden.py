@@ -52,7 +52,7 @@ def test_greedy_matches_hugging_face(model, expected, prompt):
     assert_same_or_near_tie(model, prompt, out, expected[prompt])
 
 
-@pytest.mark.parametrize("schedule", ["prefill-first", "alternate"])
+@pytest.mark.parametrize("schedule", ["prefill-first", "alternate", "mixed"])
 @pytest.mark.parametrize("budget", [7, 512])  # prompts in pieces, and in one
 @pytest.mark.parametrize("overlap", [False, True])
 def test_a_batch_of_different_lengths_matches_hugging_face(model, expected, schedule, budget, overlap):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from impl import kernels
 from impl.config import ModelConfig
 from impl.kv_cache import Paged
 from impl.layers import Attention, GatedMLP, RMSNorm, RotaryEmbedding
@@ -13,7 +14,8 @@ from .base import CausalLM
 
 
 class Qwen3DecoderLayer(nn.Module):
-    """Pre-norm transformer block: attention, then the gated MLP, each with a residual."""
+    """Pre-norm transformer block: attention, then the gated MLP, each with a residual. A residual is
+    added by the norm that reads the sum, so the block hands back its MLP's output not yet added."""
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -23,10 +25,11 @@ class Qwen3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.hidden_act)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-                cache: Paged | None = None, layer_idx: int = 0) -> torch.Tensor:
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache, layer_idx)
-        return x + self.mlp(self.post_attention_layernorm(x))
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None, *args) -> torch.Tensor:
+        norm = self.input_layernorm
+        hidden = kernels.add_norm(x, residual, norm.weight, norm.eps)
+        norm = self.post_attention_layernorm
+        return self.mlp(kernels.add_norm(x, self.self_attn(hidden, *args), norm.weight, norm.eps))
 
 
 class Qwen3Model(nn.Module):
@@ -40,16 +43,18 @@ class Qwen3Model(nn.Module):
         self.rotary = RotaryEmbedding(cfg.head_dim, cfg.rope_theta, cfg.max_position_embeddings)
 
     def forward(self, input_ids: torch.Tensor, cache: Paged | None = None) -> torch.Tensor:
-        x = self.embed_tokens(input_ids)  # (batch, seq, hidden)
+        """input_ids: (batch, seq), or with a cache view the step's new tokens, (tokens,). Returns the
+        same shape plus (hidden,)."""
+        shape = input_ids.shape
+        x = self.embed_tokens(input_ids.reshape(-1))  # (tokens, hidden)
         if cache is None:
-            positions = torch.arange(input_ids.shape[1], device=input_ids.device)[None]
+            positions = torch.arange(shape[1], device=input_ids.device).repeat(shape[0])
         else:
             positions = cache.positions
-        cos, sin = self.rotary(positions)
-        cos, sin = cos[:, None], sin[:, None]  # broadcast over heads
+        residual = None
         for i, layer in enumerate(self.layers):
-            x = layer(x, cos, sin, cache, i)
-        return self.norm(x)
+            residual = layer(x, residual, self.rotary.cos, self.rotary.sin, positions, cache, i, shape)
+        return kernels.add_norm(x, residual, self.norm.weight, self.norm.eps).view(*shape, -1)
 
 
 class Qwen3ForCausalLM(CausalLM):
@@ -63,8 +68,8 @@ class Qwen3ForCausalLM(CausalLM):
     def forward(self, input_ids: torch.Tensor, logits_to_keep: int = 0,
                 cache: Paged | None = None, last: torch.Tensor | None = None) -> torch.Tensor:
         hidden = self.model(input_ids, cache)
-        if last is not None:  # one position per row: the end of each padded prompt
-            hidden = hidden[torch.arange(len(last), device=last.device), last][:, None]
+        if last is not None:  # one token per row: the last of each finished prompt
+            hidden = hidden[last][:, None]
         elif logits_to_keep:
             hidden = hidden[:, -logits_to_keep:]
         return self.lm_head(hidden)
