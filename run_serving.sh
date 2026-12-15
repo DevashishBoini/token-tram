@@ -3,7 +3,10 @@
 # graphs off and the same KV memory, page size, batch limit and prefill budget. A new server is started
 # for each load. Usage: ./run_serving.sh <label> tram|vllm|sglang
 #   VLLM_PYTHON, SGLANG_PYTHON  the python of the environment each is installed in
-#   ONLY="name name"            just those loads
+#   ONLY="name name"            just those loads; the rate sweep (sweep-serve-16, ...) is run only so
+# vllm-graphs and sglang-graphs are the same with CUDA graphs on and each engine's own attention kernel.
+# Serving loads also report goodput: requests a second whose first token came within 200 ms and whose
+# later tokens took at most 15 ms each.
 set -uo pipefail
 cd "$(dirname "$0")"
 label=${1:?usage: ./run_serving.sh <label> tram|vllm|sglang}
@@ -27,25 +30,31 @@ print(int($1 * 2**30) // (2 * c['num_hidden_layers'] * c['num_key_value_heads'] 
     local cmd
     case $engine in
         tram) cmd=(python -m impl.server --model $model --port $port --kv-gib "$1") ;;
-        vllm) cmd=(env VLLM_SERVER_DEV_MODE=1 PATH="$(dirname "${VLLM_PYTHON:?}"):$PATH" "$VLLM_PYTHON" -m vllm.entrypoints.cli.main serve $model
-                   --port $port --dtype bfloat16 --seed 0 --enforce-eager --attention-backend TRITON_ATTN
+        vllm | vllm-graphs) cmd=(env VLLM_SERVER_DEV_MODE=1 PATH="$(dirname "${VLLM_PYTHON:?}"):$PATH" "$VLLM_PYTHON" -m vllm.entrypoints.cli.main serve $model
+                   --port $port --dtype bfloat16 --seed 0
                    --kv-cache-memory-bytes "$(python -c "print(int($1 * 2**30))")" --block-size 16
                    --gpu-memory-utilization 0.8 --max-model-len $seq --max-num-seqs 256
                    --enable-chunked-prefill --max-num-batched-tokens 512 --enable-prefix-caching
-                   --async-scheduling --enable-prompt-tokens-details --disable-log-stats) ;;
-        sglang) cmd=(env PATH="$(dirname "${SGLANG_PYTHON:?}"):$PATH" "$SGLANG_PYTHON" -m sglang.launch_server --model-path $model --port $port
-                   --dtype bfloat16 --random-seed 0 --cuda-graph-backend-decode disabled
-                   --cuda-graph-backend-prefill disabled --attention-backend triton --schedule-policy fcfs
+                   --async-scheduling --enable-prompt-tokens-details --disable-log-stats)
+            [[ $engine == vllm ]] && cmd+=(--enforce-eager --attention-backend TRITON_ATTN) ;;
+        sglang | sglang-graphs) cmd=(env PATH="$(dirname "${SGLANG_PYTHON:?}"):$PATH" "$SGLANG_PYTHON" -m sglang.launch_server --model-path $model --port $port
+                   --dtype bfloat16 --random-seed 0 --schedule-policy fcfs
                    --max-total-tokens "$tokens" --mem-fraction-static 0.8 --page-size 16 --context-length $seq
                    --max-running-requests 256 --chunked-prefill-size 512 --stream-interval 1
-                   --enable-cache-report --log-level warning) ;;
+                   --enable-cache-report --log-level warning)
+            # by default it builds decode graphs only up to a batch of 8 on a 16 GB GPU
+            if [[ $engine == sglang ]]; then
+                cmd+=(--cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled --attention-backend triton)
+            else
+                cmd+=(--cuda-graph-max-bs-decode 256)
+            fi ;;
         *) echo "unknown engine $engine"; exit 2 ;;
     esac
     mkdir -p results/$label
     # its own process group, so that stopping it takes its child processes too
     setsid "${cmd[@]}" > results/$label/server.log 2>&1 &
     server=$!
-    for _ in $(seq 600); do
+    for _ in $(seq 1800); do
         curl -sf $url/health > /dev/null && return 0
         kill -0 $server 2> /dev/null || return 1
         sleep 0.5
@@ -64,6 +73,12 @@ stop_server() {
 
 server=
 trap '[[ -n $server ]] && stop_server' EXIT
+# WITH_SERVER="command" runs that once against a server instead of the loads
+if [[ -n ${WITH_SERVER:-} ]]; then
+    start_server 8 || { tail -20 results/$label/server.log; exit 1; }
+    $WITH_SERVER
+    exit
+fi
 failed=()
 for load in $loads; do
     [[ -f results/$label/$load.json ]] && { echo "== $load: done already"; continue; }
@@ -71,6 +86,7 @@ for load in $loads; do
     [[ $load == squeeze-serve ]] && kv=0.5
     extra=(--backend http --url $url)
     [[ $load == *-throughput ]] && extra+=(--repeats 3)
+    [[ $load == *-serve* ]] && extra+=(--goodput ttft:200 tpot:15)
     if start_server $kv; then
         ONLY=$load ./run_shared.sh "$label" "${extra[@]}" || failed+=("$load")
     else

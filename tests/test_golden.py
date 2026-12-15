@@ -67,3 +67,18 @@ def test_a_batch_of_different_lengths_matches_hugging_face(model, expected, sche
                 out[e.uid].append(e.token)
     for i, prompt in enumerate(hf_reference.PROMPTS):
         assert_same_or_near_tie(model, hf_reference.prompt_ids(prompt), out[str(i)], expected[prompt])
+
+
+@pytest.mark.parametrize("schedule", ["prefill-first", "mixed"])
+def test_a_batch_replayed_from_cuda_graphs_matches_hugging_face(model, expected, schedule):
+    engine = Engine(model, DEVICE, model.config.eos_token_ids, max_batch=len(hf_reference.PROMPTS),
+                    prefill_budget=7, schedule=schedule, graphs=True)
+    for i, prompt in enumerate(hf_reference.PROMPTS):
+        engine.add_request(Request(str(i), hf_reference.prompt_ids(prompt), MAX_NEW_TOKENS))
+    out = {str(i): [] for i in range(len(hf_reference.PROMPTS))}
+    while engine.has_unfinished():
+        for event in engine.step():
+            if event.kind == "token":
+                out[event.uid].append(event.token)
+    for i, prompt in enumerate(hf_reference.PROMPTS):
+        assert_same_or_near_tie(model, hf_reference.prompt_ids(prompt), out[str(i)], expected[prompt])

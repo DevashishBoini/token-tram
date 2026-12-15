@@ -286,6 +286,7 @@ def main() -> None:
     parser.add_argument("--schedule", choices=SCHEDULES, default="mixed")
     parser.add_argument("--no-overlap", action="store_true")
     parser.add_argument("--no-prefix-cache", action="store_true")
+    parser.add_argument("--no-graphs", action="store_true", help="launch every kernel of every step")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -295,7 +296,7 @@ def main() -> None:
         "model": args.model, "device": args.device or ("cuda" if torch.cuda.is_available() else "cpu"),
         "max_batch": args.max_batch, "kv_gib": args.kv_gib, "page_size": args.page_size,
         "max_seq_len": args.max_seq_len, "prefill_budget": args.prefill_budget, "schedule": args.schedule,
-        "prefix_cache": not args.no_prefix_cache, "overlap": not args.no_overlap})
+        "prefix_cache": not args.no_prefix_cache, "overlap": not args.no_overlap, "graphs": not args.no_graphs})
     try:
         uvicorn.run(create_app(engine, Tokenizer(args.model)), host=args.host, port=args.port,
                     log_level="warning", access_log=False)

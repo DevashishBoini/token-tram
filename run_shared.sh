@@ -65,6 +65,17 @@ bench long-throughput throughput "${long[@]}" --num-prompts 100
 bench long-serve      serve "${long[@]}" --num-prompts 100 --request-rate 0.22
 bench long-serve-over serve "${long[@]}" --num-prompts 100 --request-rate 0.45
 
+# the rate sweep: the common and the shared-prefix traffic at rising rates, to see where an engine stops
+# keeping up. About 20 s of arrivals per point, at least 200 requests. Only run when named in ONLY
+for rate in 4 8 16 32 40 48 64; do
+    n=$((rate * 20 > 200 ? rate * 20 : 200))
+    n=$((n > 1000 ? 1000 : n))
+    if [[ -n ${ONLY:-} ]]; then
+        bench "sweep-serve-$rate" serve "${load[@]}" --num-prompts $n --request-rate $rate
+        bench "sweep-prefix-serve-$rate" serve "${prefix[@]}" --num-prompts $n --request-rate $rate
+    fi
+done
+
 python -m bench report
 if ((${#failed[@]})); then
     echo "failed: ${failed[*]}"

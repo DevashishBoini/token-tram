@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 
+from impl.graphs import DecodeGraphs
 from impl.kv_cache import Paged, to_device
 from impl.radix_cache import Node, RadixCache
 from impl.sampling import GREEDY_BELOW, sample_on_device
@@ -124,7 +125,7 @@ class Engine:
     def __init__(self, model: nn.Module, device: str, eos_token_ids: Sequence[int] = (),
                  max_batch: int = 8, max_seq_len: int = 1024, prefill_budget: int = 512,
                  schedule: str = "prefill-first", num_pages: int | None = None, page_size: int = 16,
-                 prefix_cache: bool = True, overlap: bool = True):
+                 prefix_cache: bool = True, overlap: bool = True, graphs: bool = False):
         if schedule not in SCHEDULES:
             raise ValueError(f"schedule must be one of {SCHEDULES}, got {schedule!r}")
         if prefill_budget < 1:
@@ -155,6 +156,9 @@ class Engine:
         self._outbox: list[Event] = []
         if torch.device(device).type == "cuda":
             self._warm_up()
+        with torch.inference_mode():
+            self.graphs = DecodeGraphs(model, self.cache, max_batch, -(-self.max_seq_len // page_size),
+                                       device) if graphs else None
 
     @torch.inference_mode()
     def _warm_up(self) -> None:
@@ -360,8 +364,20 @@ class Engine:
         self.preemptions += 1
 
     def _forward(self, plan: list[tuple[_Running, int]]) -> _Flight | None:
-        """Launch one forward pass over the planned pieces, one after another. A request that is now
-        fed everything it has gets its next token."""
+        """Launch one forward pass over the planned pieces. With graphs, a step in which every row takes one
+        token is replayed from a graph; a step with a longer prompt piece runs as it is, all in one pass. A
+        request that is now fed everything it has gets its next token."""
+        graphed = self.graphs is not None and all(count == 1 for _, count in plan)
+        logits = self._pass(plan, graphed)
+        ready = [row for row, (job, _) in enumerate(plan) if job.pending == 0]
+        if not ready:
+            return None
+        # indexing copies, which matters for a graph: its output is overwritten by the next replay
+        return self._choose([plan[row][0] for row in ready], logits[to_device(ready, self.device)])
+
+    def _pass(self, plan: list[tuple[_Running, int]], graphed: bool) -> torch.Tensor:
+        """One forward pass over these pieces, one after another: (rows, vocab) logits of each row's last
+        token."""
         ids, waiting, ends = [], [], []  # ends: where each row's last token is
         for job, count in plan:
             ids.extend(job.tokens[job.cached:job.cached + count])
@@ -372,18 +388,17 @@ class Engine:
         if waiting:
             at, slots = (to_device(list(x), self.device) for x in zip(*waiting))
             ids[at] = self._flight.on_device[slots]  # copied on the GPU, from the step before
-        view = Paged(self.cache, [job.pages for job, _ in plan], [job.cached for job, _ in plan],
-                     [count for _, count in plan], self.device)
-        last = to_device(ends, self.device)
-        logits = self.model(ids, cache=view, last=last)[:, 0]
+        if graphed:
+            logits = self.graphs.run(ids, [job.pages for job, _ in plan], [job.cached for job, _ in plan])
+        else:
+            view = Paged(self.cache, [job.pages for job, _ in plan], [job.cached for job, _ in plan],
+                         [count for _, count in plan], self.device)
+            logits = self.model(ids, cache=view, last=to_device(ends, self.device))[:, 0]
         for job, count in plan:
             job.cached += count
             if self.prefix_cache:
                 self._publish(job)
-        ready = [row for row, (job, _) in enumerate(plan) if job.pending == 0]
-        if not ready:
-            return None
-        return self._choose([plan[row][0] for row in ready], logits[to_device(ready, self.device)])
+        return logits
 
     def _choose(self, jobs: list[_Running], logits: torch.Tensor) -> _Flight:
         """Pick one token per row on the GPU, (rows, vocab) in, and start copying them to the CPU."""
@@ -431,11 +446,12 @@ class Engine:
 
 def engine_for_memory(model: nn.Module, device: str, *, max_batch: int, kv_gib: float, page_size: int,
                       max_seq_len: int, prefill_budget: int, schedule: str, prefix_cache: bool,
-                      overlap: bool) -> Engine:
+                      overlap: bool, graphs: bool = True) -> Engine:
     """An engine whose KV cache takes `kv_gib` of GPU memory, cut into pages."""
     config = model.config
     # what one token costs: K and V, for every layer and KV head
     per_token = 2 * config.num_layers * config.num_kv_heads * config.head_dim * next(model.parameters()).element_size()
     num_pages = int(kv_gib * 2**30) // (per_token * page_size)
     return Engine(model, device, config.eos_token_ids, max_batch, min(max_seq_len, (num_pages - 1) * page_size),
-                  prefill_budget, schedule, num_pages, page_size, prefix_cache=prefix_cache, overlap=overlap)
+                  prefill_budget, schedule, num_pages, page_size, prefix_cache=prefix_cache, overlap=overlap,
+                  graphs=graphs)

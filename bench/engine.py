@@ -30,8 +30,9 @@ class Engine(Protocol):
 
 def add_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("engine")
-    group.add_argument("--backend", choices=("tram", "http"), default="tram",
-                       help="token-tram called directly, or an OpenAI-compatible server at --url")
+    group.add_argument("--backend", choices=("tram", "http", "hf"), default="tram",
+                       help="token-tram called directly, an OpenAI-compatible server at --url, or Hugging Face "
+                            "in static batches of --max-batch")
     group.add_argument("--url", default="http://127.0.0.1:8000", help="the server, with --backend http")
     group.add_argument("--model", default="weights/Qwen3-0.6B")
     group.add_argument("--device", default=None, help="cuda if available, else cpu")
@@ -40,6 +41,7 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--page-size", type=int, default=16, help="tokens per KV cache page")
     group.add_argument("--no-overlap", action="store_true", help="read each step's tokens before launching the next")
     group.add_argument("--no-prefix-cache", action="store_true", help="do not reuse the pages of earlier prompts")
+    group.add_argument("--no-graphs", action="store_true", help="launch every kernel of every step")
     group.add_argument("--max-seq-len", type=int, default=16384, help="longest prompt plus output accepted")
     group.add_argument("--prefill-budget", type=int, default=512, help="prompt tokens prefilled per step")
     group.add_argument("--schedule", choices=("prefill-first", "alternate", "mixed"), default="mixed",
@@ -64,7 +66,8 @@ class TokenTram:
         self.core = engine_for_memory(model, device, max_batch=args.max_batch, kv_gib=args.kv_gib,
                                       page_size=args.page_size, max_seq_len=args.max_seq_len,
                                       prefill_budget=args.prefill_budget, schedule=args.schedule,
-                                      prefix_cache=not args.no_prefix_cache, overlap=not args.no_overlap)
+                                      prefix_cache=not args.no_prefix_cache, overlap=not args.no_overlap,
+                                      graphs=not args.no_graphs)
         self.load_s = loaded - start
         self.init_s = time.perf_counter() - loaded
         self.vocab_size = model.config.vocab_size
@@ -115,6 +118,10 @@ class TokenTram:
 def from_args(args: argparse.Namespace) -> Engine:
     if args.backend == "tram":
         return TokenTram(args)
+    if args.backend == "hf":
+        from bench.hf import HFEngine
+
+        return HFEngine(args)
     from bench.http import HTTPEngine
 
     return HTTPEngine(args)

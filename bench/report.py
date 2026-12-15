@@ -17,7 +17,7 @@ from bench.metrics import PERCENTILES, SATURATED_BELOW_PERCENT
 # (column title, path into "summary"). A path to a distribution is shown as p50 / p90 / p99.
 COLUMNS = {
     "serve": [("TTFT ms", "ttft_ms"), ("TPOT ms", "tpot_ms"), ("ITL ms", "itl_ms"), ("E2E ms", "e2el_ms"),
-              ("out tok/s", "output_throughput"), ("rate kept %", "rate_kept_percent"),
+              ("out tok/s", "output_throughput"), ("rate kept %", "rate_kept_percent"), ("goodput req/s", "goodput"),
               ("prefix hit %", "prefix_hit_percent")],
     "throughput": [("req/s", "request_throughput"), ("out tok/s", "output_throughput"),
                    ("total tok/s", "total_token_throughput"), ("TTFT ms", "ttft_ms"), ("E2E ms", "e2el_ms"),

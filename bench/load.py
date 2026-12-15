@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import time
 from collections.abc import Callable
 
 from bench import datasets, engine, metrics
@@ -52,12 +53,16 @@ def run_load(args: argparse.Namespace, mode: str, prepare: Callable[[list[Reques
         if warmup:
             drive(eng, warmup, f"{label} warmup", show_progress=False)
         eng.reset(keep_cache=keep_cache)
+        cpu = time.process_time()
         records, duration = drive(eng, requests, label)
+        cpu = time.process_time() - cpu
         stats = eng.stats()
         metrics.verify(records)
         if stats.get("leaked_pages"):
             raise metrics.InvalidRun(f"{stats['leaked_pages']} KV pages are still held after the run")
         summary = metrics.summarize(records, duration, slos_ms)
+        # this process's CPU time: over HTTP, near 100% would mean the load generator is what is measured
+        summary["client_cpu_percent"] = 100 * cpu / duration
         if shared:
             summary["prefix_hit_percent"] = 100 * stats.get("prefix_hit_rate", 0.0)
         logger.info("%s: %.1f s, %.0f output tok/s, %d preemptions", label, duration,
