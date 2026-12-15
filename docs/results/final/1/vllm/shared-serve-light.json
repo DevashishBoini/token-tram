@@ -1,0 +1,146 @@
+{
+  "label": "vllm-fair",
+  "name": "shared-serve-light",
+  "mode": "serve",
+  "workload": "34596513553d",
+  "summary": {
+    "completed": 150,
+    "cancelled": 0,
+    "wasted_tokens": 0,
+    "duration_s": 417.2696667570017,
+    "output_tokens": 19391,
+    "request_throughput": 0.3594797608122159,
+    "output_throughput": 46.47114694606452,
+    "total_token_throughput": 138.26789866707196,
+    "ttft_ms": {
+      "n": 150,
+      "mean": 23.463625406486255,
+      "p50": 12.295924852224971,
+      "p90": 46.228445323322354,
+      "p99": 162.1539409944618
+    },
+    "tpot_ms": {
+      "n": 150,
+      "mean": 2.608316871474584,
+      "p50": 2.488873853932369,
+      "p90": 3.294778179299289,
+      "p99": 3.956805346490225
+    },
+    "itl_ms": {
+      "n": 19241,
+      "mean": 2.5745574237799573,
+      "p50": 2.153421999537386,
+      "p90": 3.626189998612972,
+      "p99": 4.202140599227277
+    },
+    "e2el_ms": {
+      "n": 150,
+      "mean": 353.71068801282064,
+      "p50": 351.3960597631183,
+      "p90": 494.0285018297317,
+      "p99": 652.3892541760612
+    },
+    "rate_kept_percent": 99.90915786550877,
+    "goodput": 0.3570832290734678,
+    "client_cpu_percent": 1.1301663278453178
+  },
+  "engine": {
+    "prefix_hit_rate": 0.0
+  },
+  "runs": [
+    {
+      "completed": 150,
+      "cancelled": 0,
+      "wasted_tokens": 0,
+      "duration_s": 417.2696667570017,
+      "output_tokens": 19391,
+      "request_throughput": 0.3594797608122159,
+      "output_throughput": 46.47114694606452,
+      "total_token_throughput": 138.26789866707196,
+      "ttft_ms": {
+        "n": 150,
+        "mean": 23.463625406486255,
+        "p50": 12.295924852224971,
+        "p90": 46.228445323322354,
+        "p99": 162.1539409944618
+      },
+      "tpot_ms": {
+        "n": 150,
+        "mean": 2.608316871474584,
+        "p50": 2.488873853932369,
+        "p90": 3.294778179299289,
+        "p99": 3.956805346490225
+      },
+      "itl_ms": {
+        "n": 19241,
+        "mean": 2.5745574237799573,
+        "p50": 2.153421999537386,
+        "p90": 3.626189998612972,
+        "p99": 4.202140599227277
+      },
+      "e2el_ms": {
+        "n": 150,
+        "mean": 353.71068801282064,
+        "p50": 351.3960597631183,
+        "p90": 494.0285018297317,
+        "p99": 652.3892541760612
+      },
+      "rate_kept_percent": 99.90915786550877,
+      "goodput": 0.3570832290734678,
+      "client_cpu_percent": 1.1301663278453178
+    }
+  ],
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 11653 MiB, 37.20, 1237 MHz, 57.67 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 11657 MiB, 45.70, 2932 MHz, 168.90 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-14T16:19:57+00:00",
+    "commit": "936baf1",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39"
+  },
+  "config": {
+    "mode": "serve",
+    "out": "results",
+    "label": "vllm-fair",
+    "name": "shared-serve-light",
+    "seed": 0,
+    "dataset": "random",
+    "num_prompts": 150,
+    "input_len": 256,
+    "output_len": 128,
+    "range_ratio": 0.5,
+    "prefix_len": 384,
+    "request_rate": 0.4,
+    "burstiness": 1.0,
+    "cancel_ratio": 0.0,
+    "goodput": [
+      [
+        "ttft",
+        200.0
+      ],
+      [
+        "tpot",
+        15.0
+      ]
+    ],
+    "repeats": 1,
+    "num_warmups": 4,
+    "cold": false,
+    "backend": "http",
+    "url": "http://127.0.0.1:8765",
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 256,
+    "kv_gib": 8.0,
+    "page_size": 16,
+    "no_overlap": false,
+    "no_prefix_cache": false,
+    "no_graphs": false,
+    "max_seq_len": 16384,
+    "prefill_budget": 512,
+    "schedule": "mixed"
+  }
+}

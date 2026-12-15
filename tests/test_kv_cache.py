@@ -99,3 +99,25 @@ def test_the_attention_kernel_matches_the_plain_form_on_a_mixed_batch():
     slow = kernels.attend(q.cpu().float(), cache.k[0].cpu().float(), cache.v[0].cpu().float(), view.table.cpu(),
                           [(blocks.cpu(), most) for blocks, most in view.blocks], 16)
     torch.testing.assert_close(fast.cpu().float(), slow, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
+@pytest.mark.parametrize("requests", [1, 3, 5])  # keys read in 8 parts, in 4, and in one
+@torch.no_grad()
+def test_the_attention_kernel_matches_the_plain_form_however_the_keys_are_split(requests):
+    torch.manual_seed(4)
+    heads, kv_heads, dim = 16, 8, 128
+    cache = PagedKVCache(1, kv_heads, dim, 1000, 16, "cuda", torch.bfloat16)
+    for t in cache.k + cache.v:
+        t.copy_(torch.randn_like(t))
+    for counts in ([1], [21]):  # decode tokens, and prompt pieces that start in one part and end in another
+        counts = counts * requests
+        cached = [2000, 3, 130, 700, 64][:requests]
+        pages = [cache.take(-(-(c + n) // 16)) for c, n in zip(cached, counts)]
+        view = Paged(cache, pages, cached, counts, "cuda")
+        q = torch.randn(sum(counts), heads, dim, device="cuda", dtype=torch.bfloat16)
+        fast = kernels.attend(q, cache.k[0], cache.v[0], view.table, view.blocks, 16)
+        slow = kernels.attend(q.cpu().float(), cache.k[0].cpu().float(), cache.v[0].cpu().float(),
+                              view.table.cpu(), [(blocks.cpu(), most) for blocks, most in view.blocks], 16)
+        torch.testing.assert_close(fast.cpu().float(), slow, atol=3e-2, rtol=3e-2)
+        cache.give([p for row in pages for p in row])

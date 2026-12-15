@@ -1,0 +1,70 @@
+{
+  "label": "tram-fair",
+  "name": "latency",
+  "mode": "latency",
+  "workload": "fc3abae25cb4",
+  "summary": {
+    "prefill_ms": {
+      "n": 10,
+      "mean": 21.845087100882665,
+      "p50": 21.906613001192454,
+      "p90": 22.79039179920801,
+      "p99": null
+    },
+    "decode_step_ms": {
+      "n": 630,
+      "mean": 2.788467195239805,
+      "p50": 2.5680439994175686,
+      "p90": 2.8143851006461773,
+      "p99": 7.719988190474403
+    },
+    "batch_ms": {
+      "n": 10,
+      "mean": 192.22925420071988,
+      "p50": 187.82711600033508,
+      "p90": 213.95539169789117,
+      "p99": null
+    }
+  },
+  "engine": {
+    "prefix_hit_rate": 0.0,
+    "preemptions": 0,
+    "leaked_pages": 0
+  },
+  "gpu": {
+    "before": "NVIDIA GeForce RTX 5070 Ti, 11488 MiB, 40.70, 2625 MHz, 71.04 W",
+    "after": "NVIDIA GeForce RTX 5070 Ti, 11527 MiB, 42.00, 2932 MHz, 163.87 W"
+  },
+  "environment": {
+    "timestamp": "2026-12-14T15:44:26+00:00",
+    "commit": "936baf1",
+    "dirty": false,
+    "python": "3.12.16",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39"
+  },
+  "config": {
+    "mode": "latency",
+    "out": "results",
+    "label": "tram-fair",
+    "name": "latency",
+    "seed": 0,
+    "batch_size": 8,
+    "input_len": 128,
+    "output_len": 64,
+    "iterations": 10,
+    "num_warmups": 3,
+    "backend": "http",
+    "url": "http://127.0.0.1:8765",
+    "model": "weights/Qwen3-0.6B",
+    "device": null,
+    "max_batch": 256,
+    "kv_gib": 8.0,
+    "page_size": 16,
+    "no_overlap": false,
+    "no_prefix_cache": false,
+    "no_graphs": false,
+    "max_seq_len": 16384,
+    "prefill_budget": 512,
+    "schedule": "mixed"
+  }
+}

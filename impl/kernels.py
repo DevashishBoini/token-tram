@@ -70,10 +70,11 @@ if triton is not None:
             tl.store(at + HALF + i, y.to(q.dtype.element_ty))
 
     @triton.jit
-    def _attend(q, k, v, table, blocks, out, scale, stride_tb, stride_kh, Q: tl.constexpr,
+    def _attend(q, k, v, table, blocks, out, norms, tops, scale, stride_tb, stride_kh, Q: tl.constexpr,
                 GROUP: tl.constexpr, PAD: tl.constexpr, HD: tl.constexpr, PAGE: tl.constexpr,
-                BLOCK: tl.constexpr, HEADS: tl.constexpr):
+                BLOCK: tl.constexpr, HEADS: tl.constexpr, SPLITS: tl.constexpr):
         block, head = tl.program_id(0), tl.program_id(1)  # up to Q tokens of a request, one KV head
+        split = tl.program_id(2)  # and one part of its keys
         row = tl.load(blocks + block * 4)
         first = tl.load(blocks + block * 4 + 1)  # where the block's tokens are in the step
         count = tl.load(blocks + block * 4 + 2)
@@ -86,9 +87,11 @@ if triton is not None:
         top = tl.full([PAD], float("-inf"), tl.float32)  # running max, normalizer and weighted sum
         norm = tl.zeros([PAD], tl.float32)
         acc = tl.zeros([PAD, HD], tl.float32)
-        for start in range(0, position + count, BLOCK):
+        length = position + count
+        each = ((length + BLOCK - 1) // BLOCK + SPLITS - 1) // SPLITS * BLOCK  # keys a part holds
+        for start in range(split * each, tl.minimum((split + 1) * each, length), BLOCK):
             n = start + tl.arange(0, BLOCK)
-            valid = n < position + count
+            valid = n < length
             page = tl.load(table + row * stride_tb + n // PAGE, mask=valid, other=0)
             at = head * stride_kh + (page * PAGE + n % PAGE)[:, None] * HD + d[None, :]
             keys = tl.load(k + at, mask=valid[:, None], other=0.0)
@@ -102,7 +105,37 @@ if triton is not None:
             values = tl.load(v + at, mask=valid[:, None], other=0.0)
             acc = acc * shrink[:, None] + tl.dot(weight.to(values.dtype), values)
             top = new_top
+        if SPLITS == 1:
+            tl.store(out + at_q, (acc / norm[:, None]).to(out.dtype.element_ty), mask=real[:, None])
+        else:  # a part of the answer: its sums are left in float32 for _merge
+            at = ((block * (HEADS // GROUP) + head) * SPLITS + split) * PAD + g
+            tl.store(out + at[:, None] * HD + d[None, :], acc)
+            tl.store(norms + at, norm)
+            tl.store(tops + at, top)
+
+    @triton.jit
+    def _merge(accs, norms, tops, blocks, out, Q: tl.constexpr, GROUP: tl.constexpr, PAD: tl.constexpr,
+               HD: tl.constexpr, HEADS: tl.constexpr, SPLITS: tl.constexpr):
+        block, head = tl.program_id(0), tl.program_id(1)
+        first = tl.load(blocks + block * 4 + 1)
+        count = tl.load(blocks + block * 4 + 2)
+        g, d = tl.arange(0, PAD), tl.arange(0, HD)
+        token, sub = g // GROUP, g % GROUP
+        real = (g < Q * GROUP) & (token < count)
+        top = tl.full([PAD], float("-inf"), tl.float32)
+        norm = tl.zeros([PAD], tl.float32)
+        acc = tl.zeros([PAD, HD], tl.float32)
+        for split in range(SPLITS):
+            at = ((block * (HEADS // GROUP) + head) * SPLITS + split) * PAD + g
+            other = tl.load(tops + at)  # -inf for a part that holds no key the token sees
+            new_top = tl.maximum(top, other)
+            mine = tl.where(top == float("-inf"), 0.0, tl.exp(top - new_top))
+            theirs = tl.where(other == float("-inf"), 0.0, tl.exp(other - new_top))
+            norm = norm * mine + tl.load(norms + at) * theirs
+            acc = acc * mine[:, None] + tl.load(accs + at[:, None] * HD + d[None, :]) * theirs[:, None]
+            top = new_top
         acc = acc / norm[:, None]
+        at_q = ((first + token) * HEADS + head * GROUP + sub)[:, None] * HD + d[None, :]
         tl.store(out + at_q, acc.to(out.dtype.element_ty), mask=real[:, None])
 
     @triton.jit
@@ -159,6 +192,13 @@ def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tenso
     return x * cos + torch.cat([-x2, x1], dim=-1) * sin
 
 
+def splits_for(requests: int) -> int:
+    """The parts a request's keys are read in. A program reads its keys one tile after another, and a step
+    with few requests has few programs, so its time grows with the context while the GPU sits mostly idle.
+    With more requests there are programs enough, and merging parts only adds work."""
+    return 8 if requests <= 2 else 4 if requests <= 4 else 1
+
+
 def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, table: torch.Tensor,
            blocks: list[tuple[torch.Tensor, int]], page_size: int) -> torch.Tensor:
     """q: (tokens, heads, head_dim). k, v: (kv_heads, slots, head_dim), the pages of one layer. table:
@@ -171,10 +211,18 @@ def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, table: torch.Tenso
     out = torch.empty_like(q)
     for block, most in blocks:
         if gpu(q):
-            _attend[(len(block), kv_heads)](
-                q, k, v, table, block, out, dim ** -0.5, table.stride(0), k.stride(0), Q=most, GROUP=group,
-                PAD=max(16, triton.next_power_of_2(most * group)), HD=dim, PAGE=page_size, BLOCK=BLOCK,
-                HEADS=heads)
+            pad, splits = max(16, triton.next_power_of_2(most * group)), splits_for(len(block))
+            sums, norms, tops = out, out, out  # one part writes the answer itself
+            if splits > 1:
+                parts = len(block) * kv_heads * splits
+                sums = q.new_empty((parts, pad, dim), dtype=torch.float32)
+                norms, tops = (q.new_empty((parts, pad), dtype=torch.float32) for _ in range(2))
+            _attend[(len(block), kv_heads, splits)](
+                q, k, v, table, block, sums, norms, tops, dim ** -0.5, table.stride(0), k.stride(0), Q=most,
+                GROUP=group, PAD=pad, HD=dim, PAGE=page_size, BLOCK=BLOCK, HEADS=heads, SPLITS=splits)
+            if splits > 1:
+                _merge[(len(block), kv_heads)](sums, norms, tops, block, out, Q=most, GROUP=group, PAD=pad,
+                                               HD=dim, HEADS=heads, SPLITS=splits)
             continue
         for row, first, count, position in block.tolist():
             length = position + count
