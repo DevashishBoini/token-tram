@@ -4,6 +4,17 @@ An LLM inference engine written from scratch in PyTorch and Triton, built one st
 
 **Write-up with interactive charts: [devashish-boini.vercel.app/projects/token-tram](https://devashish-boini.vercel.app/projects/token-tram)**
 
+## At a glance
+
+![Throughput, stage by stage](docs/charts/01-throughput-by-stage.png)
+
+![Offline throughput against vLLM and SGLang](docs/charts/04-offline-throughput.png)
+
+| | |
+|---|---|
+| ![Decode step, stage by stage](docs/charts/02-decode-step-by-stage.png) | ![Time to first token, stage by stage](docs/charts/03-ttft-by-stage.png) |
+| ![Time per token as traffic rises](docs/charts/05-time-per-token-vs-rate.png) | ![Decode step as the prompt grows](docs/charts/06-decode-step-by-prompt-length.png) |
+
 ## Results
 
 The finished engine (stage 11) against vLLM 0.35.0 and SGLang 1.0.0, over HTTP, on one RTX 5070 Ti, with CUDA graphs on for all three. All three run the weights and the KV cache in bfloat16, with no quantisation. 42 loads in all.
