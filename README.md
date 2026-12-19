@@ -50,7 +50,7 @@ Each stage is a git tag with only that stage's code and a README, measured again
 | 10 | [CUDA graphs](https://github.com/DevashishBoini/token-tram/tree/stage-10) | Kernel launches per step 260 → 6; one-request step 4.1 → 2.6 ms |
 | 11 | [Split-key attention](https://github.com/DevashishBoini/token-tram/tree/stage-11) | Step with a 4,096-token prompt 4.9 → 3.2 ms, level with vLLM and SGLang |
 
-The gains compare each stage with the one before it, from the numbers in that stage's README. Throughput moves by about 15% between runs on this machine, so small differences are not claimed.
+The gains compare each stage with the one before it, from the numbers in that stage's README.
 
 ## Run it
 
