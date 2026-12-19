@@ -51,6 +51,28 @@ poetry run pytest tests/
 poetry run python -m impl.server --port 8000
 ```
 
+## Send it a request
+
+With the server running (`poetry run python -m impl.server --port 8000`), it speaks the OpenAI completions format:
+
+```bash
+curl localhost:8000/v1/completions -H "Content-Type: application/json" \
+  -d '{"prompt": "The capital of France is", "max_tokens": 16, "temperature": 0}'
+```
+
+```json
+{"object":"text_completion","model":"token-tram","choices":[{"index":0,"text":" Paris. The capital of France is also the capital of the Republic of France.","finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":16,"total_tokens":21}}
+```
+
+Add `"stream": true` to receive the tokens as they are produced, as server-sent events (`data: {...}` lines):
+
+```bash
+curl -N localhost:8000/v1/completions -H "Content-Type: application/json" \
+  -d '{"prompt": "Write one sentence about trams.", "max_tokens": 24, "temperature": 0, "stream": true}'
+```
+
+`prompt` can be text or a list of token ids. Other fields: `temperature`, `top_p`, `top_k`, `seed`, `ignore_eos`, `return_token_ids`. `GET /v1/models` and `GET /health` also work.
+
 Each stage's README says what changed and how to run it. The kernels are written in Triton, which needs a C compiler the first time they run.
 
 ## License
