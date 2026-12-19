@@ -14,6 +14,7 @@ An LLM inference engine written from scratch in PyTorch and Triton, built one st
 |---|---|
 | ![Decode step, stage by stage](docs/charts/02-decode-step-by-stage.png) | ![Time to first token, stage by stage](docs/charts/03-ttft-by-stage.png) |
 | ![Time per token as traffic rises](docs/charts/05-time-per-token-vs-rate.png) | ![Decode step as the prompt grows](docs/charts/06-decode-step-by-prompt-length.png) |
+| ![Tail: time per token, p99](docs/charts/07-time-per-token-p99.png) | ![Tail: time to first token, p99](docs/charts/08-first-token-p99.png) |
 
 ## Results
 
@@ -24,12 +25,27 @@ The finished engine (stage 11) against vLLM 0.35.0 and SGLang 1.0.0, over HTTP, 
 | Output tokens/s, common traffic | 9,668 | 9,625 | 7,834 |
 | Output tokens/s, shared prefix | 9,291 | 9,442 | 8,354 |
 | Output tokens/s, mixed lengths | 6,304 | 6,413 | 5,959 |
-| Decode step at 4,096 tokens (ms) | 2.59 | 2.54 | 2.56 |
-| First token, typical load (ms) | 10.9 | 11.7 | 13.7 |
-| Time per token at 48 req/s (ms) | 4.3 | 3.9 | 6.0 |
-| Time per token at 64 req/s (ms) | 7.3 | 5.3 | 11.5 |
+| Decode step at 4,096 tokens (ms, median) | 2.59 | 2.54 | 2.56 |
+| First token, typical load (ms, median) | 10.9 | 11.7 | 13.7 |
+| Time per token at 48 req/s (ms, median) | 4.3 | 3.9 | 6.0 |
+| Time per token at 64 req/s (ms, median) | 7.3 | 5.3 | 11.5 |
 
-token-tram is within 6% of the faster of vLLM and SGLang on offline throughput, and close to vLLM on time per token up to 48 requests a second. At 64 requests a second it falls behind vLLM. This is one small model on one GPU, so it says nothing about larger models. The full comparison, the settings and the raw result files are in [stage 11](https://github.com/DevashishBoini/token-tram/tree/stage-11).
+token-tram is within 6% of the faster of vLLM and SGLang on offline throughput, and close to vLLM on median time per token up to 48 requests a second. At 64 requests a second it falls behind vLLM. This is one small model on one GPU, so it says nothing about larger models. The full comparison, the settings and the raw result files are in [stage 11](https://github.com/DevashishBoini/token-tram/tree/stage-11).
+
+### Median and tail
+
+Latencies above are medians (p50) of per-request values; offline throughput is a total over the run. The tail (p99, the value 1 request in 100 is slower than) is where token-tram is weakest:
+
+| p99, ms | token-tram | vLLM | SGLang |
+|---|---|---|---|
+| First token, typical load | 37.6 | 35.6 | 42.5 |
+| First token at 40 req/s | 161 | 38 | 110 |
+| First token at 48 req/s | 255 | 37 | 85 |
+| First token at 64 req/s | 494 | 42 | 280 |
+| Time per token at 48 req/s | 7.7 | 5.0 | 8.1 |
+| Time per token at 64 req/s | 11.8 | 7.3 | 18.8 |
+
+Up to about 32 requests a second the tail is level with the other two. From 40 a second, token-tram's slowest requests wait much longer for a first token. The cause has not been profiled.
 
 ## Stages
 
