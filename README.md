@@ -1,5 +1,12 @@
 # token-tram
 
+**An LLM inference engine written from scratch in PyTorch and Triton: within 6% of vLLM and SGLang on throughput, and level with both on long-context decoding.**
+
+- Decode step at 4,096 tokens: **96 ms → 2.6 ms** (vLLM 2.5, SGLang 2.6)
+- Median first token: **1,794 ms → 24 ms** with continuous batching; 10.9 ms at typical load against 11.7 (vLLM) and 13.7 (SGLang)
+- Fused Triton kernels and CUDA graphs: **1,597 → 6** kernel launches per step, decode step 13.5 → 3.4 ms
+- **12 tagged stages**, 42 workloads, p50 and p99, one RTX 5070 Ti. The limits are documented too: at 64 requests a second the p99 first token is behind vLLM
+
 An LLM inference engine written from scratch in PyTorch and Triton, built one stage at a time. Each stage adds one technique and is a git tag with only that stage's code and a README. Model: `Qwen/Qwen3-0.6B` in bfloat16, with no quantisation.
 
 **Write-up with interactive charts: [devashish-boini.vercel.app/projects/token-tram](https://devashish-boini.vercel.app/projects/token-tram)**
