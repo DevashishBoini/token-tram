@@ -1,12 +1,12 @@
 # token-tram
 
-An LLM inference engine written from scratch in PyTorch and Triton, built one stage at a time. Each stage adds one technique and is a git tag with only that stage's code and a README. Model: `Qwen/Qwen3-0.6B`.
+An LLM inference engine written from scratch in PyTorch and Triton, built one stage at a time. Each stage adds one technique and is a git tag with only that stage's code and a README. Model: `Qwen/Qwen3-0.6B` in bfloat16, with no quantisation.
 
 **Write-up with interactive charts: [devashish-boini.vercel.app/projects/token-tram](https://devashish-boini.vercel.app/projects/token-tram)**
 
 ## Results
 
-The finished engine (stage 11) against vLLM 0.35.0 and SGLang 1.0.0, over HTTP, on one RTX 5070 Ti, with CUDA graphs on for all three. 42 loads in all.
+The finished engine (stage 11) against vLLM 0.35.0 and SGLang 1.0.0, over HTTP, on one RTX 5070 Ti, with CUDA graphs on for all three. All three run the weights and the KV cache in bfloat16, with no quantisation. 42 loads in all.
 
 | | token-tram | vLLM | SGLang |
 |---|---|---|---|
